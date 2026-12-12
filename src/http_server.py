@@ -51,6 +51,8 @@ def _render_overlay_html(config: dict, transparent: bool = False) -> str:
   .station {{ font-size: 1.4rem; font-weight: 700; letter-spacing: 0.02em; }}
   .ai-badge {{ padding: 5px 14px; border-radius: 999px; font-size: 0.9rem; font-weight: 700; background: #1e3a8a; border: 1px solid #60a5fa; color: #dbeafe; }}
   .clock {{ font-size: 1.15rem; font-weight: 700; color: #cbd5e1; font-variant-numeric: tabular-nums; }}
+  .audio-btn {{ padding: 5px 12px; border-radius: 999px; border: 1px solid #475569; background: #1e293b; color: #e2e8f0; font-size: 0.85rem; font-weight: 700; cursor: pointer; }}
+  .audio-btn.playing {{ background: #059669; border-color: #34d399; color: #fff; }}
   main {{ flex: 1; display: flex; flex-direction: column; gap: 16px; padding: 18px 36px 12px; min-height: 0; }}
   .topic-card {{ background: rgba(24, 34, 54, 0.92); border: 1px solid #334155; border-radius: 14px; padding: 16px 24px 14px; }}
   .topic-top {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }}
@@ -89,6 +91,7 @@ def _render_overlay_html(config: dict, transparent: bool = False) -> str:
       <div class="station">{station}</div>
     </div>
     <div class="right-head">
+      {"" if transparent else '<button id="audioBtn" class="audio-btn" type="button">🔇 音声再生</button><audio id="overlayAudio" preload="none"></audio>'}
       <div class="ai-badge">{ai_badge}</div>
       <div id="clock" class="clock">--:--:--</div>
     </div>
@@ -156,6 +159,25 @@ window.addEventListener('keydown', (e) => {{
 function updateClock() {{
   const d = new Date();
   document.getElementById('clock').textContent = d.toTimeString().slice(0, 8);
+}}
+const _audioBtn = document.getElementById('audioBtn');
+const _overlayAudio = document.getElementById('overlayAudio');
+if (_audioBtn && _overlayAudio) {{
+  _audioBtn.addEventListener('click', () => {{
+    if (_overlayAudio.paused) {{
+      _overlayAudio.src = '/radio.mp3?t=' + Date.now();
+      _overlayAudio.play().then(() => {{
+        _audioBtn.textContent = '🔊 再生中';
+        _audioBtn.classList.add('playing');
+      }}).catch(() => {{}});
+    }} else {{
+      _overlayAudio.pause();
+      _overlayAudio.removeAttribute('src');
+      _overlayAudio.load();
+      _audioBtn.textContent = '🔇 音声再生';
+      _audioBtn.classList.remove('playing');
+    }}
+  }});
 }}
 setInterval(updateClock, 500);
 updateClock();
@@ -280,7 +302,6 @@ def _render_status_html(status: dict) -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="15">
 <title>{station}</title>
 <style>
   body {{ font-family: system-ui, -apple-system, sans-serif; background: #111827; color: #f3f4f6; margin: 0; padding: 24px; line-height: 1.6; }}
@@ -300,29 +321,61 @@ def _render_status_html(status: dict) -> str:
 </head>
 <body>
 <div class="wrap">
-  <h1>{station} <span class="badge {'paused' if mode == 'paused' else ''}">{mode.upper()}</span></h1>
+  <h1>{station} <span id="modeBadge" class="badge {'paused' if mode == 'paused' else ''}">{mode.upper()}</span></h1>
   <div class="card">
-    <div><strong>放送中:</strong> {topic}</div>
-    <div style="color:#9ca3af; font-size:0.9rem;">{detail}</div>
+    <div><strong>放送中:</strong> <span id="stTopic">{topic}</span></div>
+    <div id="stDetail" style="color:#9ca3af; font-size:0.9rem;">{detail}</div>
     <audio controls preload="none" src="/radio.mp3"></audio>
     <div style="margin-top:8px; font-size:0.85rem; color:#9ca3af;">
       ストリームURL: <code>/radio.mp3</code> · <a href="/overlay" target="_blank">ライブ字幕オーバーレイ (/overlay)</a> · <a href="/api/live">Live JSON</a> · <a href="/status?format=json">Status JSON</a>
     </div>
     <div class="grid">
-      <div class="stat"><span>キュー残数</span><strong>{queue_count} 本</strong></div>
-      <div class="stat"><span>リスナー数</span><strong>{listeners}</strong></div>
-      <div class="stat"><span>放送済みコーナー</span><strong>{played}</strong></div>
-      <div class="stat"><span>YouTube配信</span><strong>{html.escape(str(status.get("youtube_status", "off")))}</strong></div>
+      <div class="stat"><span>キュー残数</span><strong id="stQueue">{queue_count} 本</strong></div>
+      <div class="stat"><span>リスナー数</span><strong id="stListeners">{listeners}</strong></div>
+      <div class="stat"><span>放送済みコーナー</span><strong id="stPlayed">{played}</strong></div>
+      <div class="stat"><span>YouTube配信</span><strong id="stYt">{html.escape(str(status.get("youtube_status", "off")))}</strong></div>
     </div>
-    <div style="margin-top:10px; font-size:0.85rem; color:#9ca3af;">Producer: {producer} · 稼働時間: {uptime} s</div>
+    <div id="stProducer" style="margin-top:10px; font-size:0.85rem; color:#9ca3af;">Producer: {producer} · 稼働時間: {uptime} s</div>
   </div>
   <div class="card">
     <h2 style="margin-top:0; font-size:1.1rem;">次の待機コーナー</h2>
-    <ul>{upcoming_items}</ul>
+    <ul id="stUpcoming">{upcoming_items}</ul>
   </div>
   <h2 style="font-size:1.1rem;">直近の掛け合いログ</h2>
-  {transcripts_html}
+  <div id="stTranscripts">{transcripts_html}</div>
 </div>
+<script>
+function esc(s) {{
+  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}}
+async function refreshStatus() {{
+  try {{
+    const res = await fetch('/status?format=json', {{ cache: 'no-store' }});
+    if (!res.ok) return;
+    const st = await res.json();
+    const m = String(st.mode || 'fallback');
+    const badge = document.getElementById('modeBadge');
+    badge.textContent = m.toUpperCase();
+    badge.className = 'badge' + (m === 'paused' ? ' paused' : '');
+    document.getElementById('stTopic').textContent = st.current_topic || '';
+    document.getElementById('stDetail').textContent = st.current_detail || '';
+    document.getElementById('stQueue').textContent = (st.queue_count ?? 0) + ' 本';
+    document.getElementById('stListeners').textContent = String(st.listeners ?? 0);
+    document.getElementById('stPlayed').textContent = String(st.segments_played ?? 0);
+    document.getElementById('stYt').textContent = String(st.youtube_status || 'off');
+    document.getElementById('stProducer').textContent = 'Producer: ' + (st.producer_status || '') + ' · 稼働時間: ' + (st.uptime_sec ?? 0) + ' s';
+    const up = st.upcoming_topics || [];
+    document.getElementById('stUpcoming').innerHTML = up.length
+      ? up.map(t => '<li>' + esc(t) + '</li>').join('')
+      : '<li><em>キュー準備中...</em></li>';
+    const recs = st.recent_transcripts || [];
+    document.getElementById('stTranscripts').innerHTML = recs.length
+      ? recs.map(r => `<div class='card'><h3>${{esc(r.topic)}} <small>(${{esc(r.started_at)}})</small></h3><div class='transcript'>${{(r.lines || []).map(esc).join('<br>') || '<em>(文字起こしなし)</em>'}}</div></div>`).join('')
+      : '<p><em>まだトークログがありません。</em></p>';
+  }} catch (_e) {{}}
+}}
+setInterval(refreshStatus, 5000);
+</script>
 </body>
 </html>"""
 
