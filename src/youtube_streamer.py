@@ -496,6 +496,7 @@ class YouTubeStreamer:
 
         yt_cfg = config.get("youtube", {})
         self.rtmp_url = str(yt_cfg.get("rtmp_url", "rtmp://a.rtmp.youtube.com/live2")).rstrip("/")
+        self.backup_rtmp_url = str(yt_cfg.get("backup_rtmp_url", "")).rstrip("/")
         self.stream_key = (
             stream_key_override.strip()
             or os.environ.get("YOUTUBE_STREAM_KEY", "").strip()
@@ -634,6 +635,8 @@ class YouTubeStreamer:
             "44100",
             "-ac",
             "2",
+            "-flvflags",
+            "no_duration_filesize",
             "-f",
             output_format,
             output_target,
@@ -641,8 +644,18 @@ class YouTubeStreamer:
         return cmd
 
     def _run_loop(self) -> None:
-        target = f"{self.rtmp_url}/{self.stream_key}"
+        urls = [self.rtmp_url]
+        if self.backup_rtmp_url and self.backup_rtmp_url != self.rtmp_url:
+            urls.append(self.backup_rtmp_url)
+        attempt_idx = 0
         while not self._stop_event.is_set():
+            base_url = urls[attempt_idx % len(urls)]
+            attempt_idx += 1
+            if "?" in base_url:
+                path_part, query_part = base_url.split("?", 1)
+                target = f"{path_part.rstrip('/')}/{self.stream_key}?{query_part}"
+            else:
+                target = f"{base_url.rstrip('/')}/{self.stream_key}"
             self._status = "connecting"
             try:
                 self._stream_once(target, output_format="flv")
@@ -687,7 +700,9 @@ class YouTubeStreamer:
         )
 
         session_stop = threading.Event()
+        audio_failed = threading.Event()
         stderr_lines: list[str] = []
+        last_video_write = [time.monotonic()]
 
         def _stderr_reader() -> None:
             assert proc.stderr is not None
@@ -706,7 +721,7 @@ class YouTubeStreamer:
             conn: Optional[socket.socket] = None
             try:
                 conn, _ = srv.accept()
-                conn.settimeout(5.0)
+                conn.settimeout(12.0)
                 silence_chunk = b"\x00" * 17640  # 100ms @ 44.1kHz stereo s16le
                 while not self._stop_event.is_set() and not session_stop.is_set():
                     try:
@@ -716,7 +731,8 @@ class YouTubeStreamer:
                     conn.sendall(chunk)
             except Exception as exc:
                 if not self._stop_event.is_set() and not session_stop.is_set():
-                    logger.debug("YouTube audio socket ended: %s", exc)
+                    logger.warning("YouTube audio socket stalled/ended (%s); triggering reconnect.", exc)
+                    audio_failed.set()
             finally:
                 if conn is not None:
                     try:
@@ -728,10 +744,29 @@ class YouTubeStreamer:
                 except Exception:
                     pass
 
+        def _stall_watchdog() -> None:
+            # Detect frozen FFmpeg (RTMP send block or dropped audio socket) and force clean reconnect
+            while not self._stop_event.is_set() and not session_stop.is_set():
+                if proc.poll() is not None:
+                    return
+                stalled_sec = time.monotonic() - last_video_write[0]
+                if audio_failed.is_set() or stalled_sec > 15.0:
+                    reason = "audio pipe closed" if audio_failed.is_set() else f"video write stalled {stalled_sec:.1f}s"
+                    logger.warning("YouTube FFmpeg stall detected (%s); terminating for reconnect.", reason)
+                    self._last_error = f"FFmpeg stalled ({reason})"
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    return
+                session_stop.wait(2.0)
+
         t_err = threading.Thread(target=_stderr_reader, name="YTFFmpegErr", daemon=True)
         t_aud = threading.Thread(target=_audio_writer, name="YTAudioFeed", daemon=True)
+        t_wd = threading.Thread(target=_stall_watchdog, name="YTStallWatchdog", daemon=True)
         t_err.start()
         t_aud.start()
+        t_wd.start()
 
         try:
             assert proc.stdin is not None
@@ -749,6 +784,7 @@ class YouTubeStreamer:
                 try:
                     proc.stdin.write(rgb)
                     proc.stdin.flush()
+                    last_video_write[0] = time.monotonic()
                 except (BrokenPipeError, OSError):
                     break
                 frame_idx += 1
@@ -773,6 +809,7 @@ class YouTubeStreamer:
                     proc.kill()
             t_aud.join(timeout=2.0)
             t_err.join(timeout=2.0)
+            t_wd.join(timeout=2.0)
             if proc.returncode not in (0, None) and not self._stop_event.is_set() and max_duration_sec is None:
                 tail = " | ".join(stderr_lines[-3:])
                 self._last_error = f"FFmpeg exited {proc.returncode}: {tail}"
