@@ -88,6 +88,7 @@ def _build_live_subtitles(
             continue
         need_split = (
             spk != cur_speaker
+            or spk.startswith("♪")
             or (cur_speaker is not None and (t - last_t) > 3.0)
             or (len("".join(cur_buf)) > 55 and txt.endswith(("。", "！", "？", ".", "!", "?")))
         )

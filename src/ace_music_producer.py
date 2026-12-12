@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import random
+import re
 import shutil
 import subprocess
 import threading
@@ -865,6 +866,279 @@ def _extract_singable_lines(lyrics: str) -> list[str]:
     return lines
 
 
+def _norm_section_kind(raw_name: str) -> str:
+    """Normalize a section label from ABC comments or lyric tags."""
+    s = raw_name.strip().lower()
+    if "pre-chorus" in s or "pre chorus" in s or "prechorus" in s:
+        return "pre-chorus"
+    if "chorus" in s or "hook" in s:
+        return "chorus"
+    if "verse" in s:
+        return "verse"
+    if "bridge" in s:
+        return "bridge"
+    if "intro" in s:
+        return "intro"
+    if "outro" in s or "ending" in s:
+        return "outro"
+    if any(k in s for k in ("interlude", "solo", "instrumental", "break")):
+        return "interlude"
+    return s
+
+
+def _parse_abc_vocal_sections(abc_text: str, duration_sec: float) -> list[dict[str, Any]]:
+    """Parse ACE Music's ABC notation into timed vocal sections and note onset timestamps."""
+    if not abc_text or "V:" not in abc_text:
+        return []
+
+    m_m = re.search(r"^M:\s*(\d+)/(\d+)", abc_text, re.M)
+    m_l = re.search(r"^L:\s*(\d+)/(\d+)", abc_text, re.M)
+    m_q = re.search(r"^Q:\s*(?:(\d+)/(\d+)\s*=\s*)?(\d+(?:\.\d+)?)", abc_text, re.M)
+    m_num, m_den = (int(m_m.group(1)), int(m_m.group(2))) if m_m else (4, 4)
+    l_num, l_den = (int(m_l.group(1)), int(m_l.group(2))) if m_l else (1, 16)
+    if m_q:
+        q_num = int(m_q.group(1) or 1)
+        q_den = int(m_q.group(2) or 4)
+        q_bpm = float(m_q.group(3))
+    else:
+        q_num, q_den, q_bpm = 1, 4, 120.0
+    if q_bpm <= 0 or m_den <= 0 or l_den <= 0 or q_num <= 0:
+        return []
+
+    whole_sec = (q_den / q_num) * (60.0 / q_bpm)
+    bar_sec = (m_num / m_den) * whole_sec
+    unit_sec = (l_num / l_den) * whole_sec
+
+    sections: list[dict[str, Any]] = []
+    cur_sec: Optional[dict[str, Any]] = None
+    cur_voice: Optional[str] = None
+    cur_time = 0.0
+    prev_tied = False
+
+    def _parse_vocal_line(line: str) -> list[tuple[bool, float, bool]]:
+        # Returns list of (is_note, dur_sec, has_tie)
+        s = re.sub(r'"[^"]*"', "", line)
+        bars = [b.strip() for b in s.split("|") if b.strip()]
+        events: list[tuple[bool, float, bool]] = []
+        for b in bars:
+            mz = re.fullmatch(r"Z(\d*)", b)
+            if mz:
+                cnt = int(mz.group(1)) if mz.group(1) else 1
+                events.append((False, cnt * bar_sec, False))
+                continue
+            pos = 0
+            bar_ev: list[tuple[bool, float, bool]] = []
+            while pos < len(b):
+                m = re.match(r"(?:[\^_=]*[A-Ga-g][,']*|z|x)(\d*(?:/\d*)?)(-?)", b[pos:])
+                if m:
+                    tok = m.group(0)
+                    dur_str = m.group(1)
+                    has_tie = bool(m.group(2))
+                    is_rest = tok.startswith("z") or tok.startswith("x")
+                    if not dur_str:
+                        mult = 1.0
+                    elif "/" in dur_str:
+                        a, d = dur_str.split("/", 1)
+                        mult = (float(a) if a else 1.0) / (float(d) if d else 2.0)
+                    else:
+                        mult = float(dur_str)
+                    bar_ev.append((not is_rest, mult * unit_sec, has_tie and not is_rest))
+                    pos += len(tok)
+                else:
+                    pos += 1
+            if bar_ev:
+                events.extend(bar_ev)
+            else:
+                events.append((False, bar_sec, False))
+        return events
+
+    for raw in abc_text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("%"):
+            kind = _norm_section_kind(line.lstrip("%"))
+            cur_sec = {"kind": kind, "start": cur_time, "end": cur_time, "notes": []}
+            sections.append(cur_sec)
+            continue
+        if line.startswith("V:"):
+            cur_voice = line[2:].strip().split()[0].lower()
+            continue
+        if re.match(r"^[A-Z]:", line):
+            continue
+        if cur_voice == "vocal":
+            if cur_sec is None:
+                cur_sec = {"kind": "verse", "start": cur_time, "end": cur_time, "notes": []}
+                sections.append(cur_sec)
+            for is_note, dur, has_tie in _parse_vocal_line(line):
+                if is_note:
+                    if prev_tied and cur_sec["notes"]:
+                        s0, _e0 = cur_sec["notes"][-1]
+                        cur_sec["notes"][-1] = (s0, cur_time + dur)
+                    else:
+                        cur_sec["notes"].append((cur_time, cur_time + dur))
+                    prev_tied = has_tie
+                else:
+                    prev_tied = False
+                cur_time += dur
+                cur_sec["end"] = cur_time
+
+    if cur_time <= 0.0 or not sections:
+        return []
+
+    # Scale ABC timestamps to match the actual rendered WAV duration
+    scale = duration_sec / cur_time if duration_sec > 0 else 1.0
+    if not (0.75 <= scale <= 1.25):
+        scale = 1.0
+    for sc in sections:
+        sc["start"] *= scale
+        sc["end"] *= scale
+        sc["notes"] = [(s * scale, e * scale) for s, e in sc["notes"]]
+
+    # Attach pickup (anacrusis) notes at the tail of an intro/interlude to the next vocal section
+    non_vocal_kinds = ("intro", "interlude", "outro")
+    for i in range(len(sections) - 1):
+        sc = sections[i]
+        nxt = sections[i + 1]
+        if (
+            sc["kind"] in non_vocal_kinds
+            and sc["notes"]
+            and len(sc["notes"]) <= 8
+            and (sc["end"] - sc["notes"][0][0]) <= 3.5
+            and nxt["kind"] not in non_vocal_kinds
+        ):
+            nxt["notes"] = sc["notes"] + nxt["notes"]
+            sc["notes"] = []
+
+    return [sc for sc in sections if sc["notes"] and sc["kind"] not in non_vocal_kinds]
+
+
+def _parse_lyric_sections(lyrics: str) -> list[dict[str, Any]]:
+    """Split lyrics into ordered sections (including instrumental markers)."""
+    sections: list[dict[str, Any]] = []
+    cur_kind = "verse"
+    cur_lines: list[str] = []
+    has_tag = False
+    for raw in lyrics.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            if cur_lines or has_tag:
+                sections.append({"kind": cur_kind, "lines": cur_lines})
+                cur_lines = []
+            tag_main = s[1:-1].split(" - ", 1)[0]
+            cur_kind = _norm_section_kind(tag_main)
+            has_tag = True
+        else:
+            cur_lines.append(s)
+    if cur_lines or has_tag:
+        sections.append({"kind": cur_kind, "lines": cur_lines})
+    return sections
+
+
+def _line_weight(line: str) -> float:
+    """Estimate relative sung length (mora/syllable count) of a lyric line."""
+    cleaned = re.sub(r"[\s\u3000、。,.!?！？・\-—'\"「」『』()（）]", "", line)
+    if not cleaned:
+        return 2.0
+    w = 0.0
+    for ch in cleaned:
+        w += 0.35 if ord(ch) < 128 else 1.0
+    return max(2.0, w)
+
+
+def _align_lyrics_with_abc(
+    lyrics: str,
+    abc_text: str,
+    duration_sec: float,
+    lead_sec: float = 0.4,
+) -> Optional[list[tuple[float, str]]]:
+    """Align lyric lines to actual vocal melody note timestamps parsed from ACE Music's ABC score."""
+    all_l_secs = _parse_lyric_sections(lyrics)
+    l_secs = [s for s in all_l_secs if s["lines"]]
+    a_secs = _parse_abc_vocal_sections(abc_text, duration_sec)
+    if not l_secs or not a_secs:
+        return None
+
+    # If the ABC score folded pre-chorus into verse, merge lyric pre-chorus into the preceding verse
+    a_has_pre = any(s["kind"] == "pre-chorus" for s in a_secs)
+    if not a_has_pre and any(s["kind"] == "pre-chorus" for s in l_secs):
+        merged: list[dict[str, Any]] = []
+        for ls in l_secs:
+            if ls["kind"] == "pre-chorus" and merged and merged[-1]["kind"] == "verse":
+                merged[-1]["lines"].extend(ls["lines"])
+            else:
+                merged.append({"kind": ls["kind"], "lines": list(ls["lines"])})
+        l_secs = merged
+
+    def _distribute_on_notes(lines: list[str], notes: list[tuple[float, float]]) -> list[tuple[float, str]]:
+        weights = [_line_weight(ln) for ln in lines]
+        total_w = sum(weights) or 1.0
+        n_notes = len(notes)
+        res: list[tuple[float, str]] = []
+        cum = 0.0
+        for ln, w in zip(lines, weights):
+            idx = min(n_notes - 1, int(round((cum / total_w) * n_notes)))
+            t = max(0.5, notes[idx][0] - lead_sec)
+            res.append((t, ln))
+            cum += w
+        return res
+
+    raw_pairs: list[tuple[float, str]] = []
+    if len(l_secs) == len(a_secs):
+        for ls, as_ in zip(l_secs, a_secs):
+            raw_pairs.extend(_distribute_on_notes(ls["lines"], as_["notes"]))
+    else:
+        all_lines = [ln for ls in l_secs for ln in ls["lines"]]
+        all_notes = [nt for as_ in a_secs for nt in as_["notes"]]
+        raw_pairs = _distribute_on_notes(all_lines, all_notes)
+
+    out: list[tuple[float, str]] = []
+    prev_t = 0.6
+    max_t = max(1.0, duration_sec - 1.5)
+    for t, ln in raw_pairs:
+        t = min(max_t, max(prev_t + 0.4, t))
+        out.append((round(t, 2), ln))
+        prev_t = t
+    return out
+
+
+def _estimate_lyrics_by_structure(lyrics: str, duration_sec: float) -> list[tuple[float, str]]:
+    """Fallback structure-aware lyric pacing when ABC score is unavailable."""
+    sections = _parse_lyric_sections(lyrics)
+    if not sections:
+        return []
+
+    # Assign relative time weights to both vocal lines and instrumental sections (intro/interlude/outro)
+    items: list[tuple[Optional[str], float]] = []
+    for sec in sections:
+        kind = sec["kind"]
+        lines = sec["lines"]
+        if lines:
+            for ln in lines:
+                items.append((ln, _line_weight(ln)))
+        elif kind == "intro":
+            items.append((None, 28.0))
+        elif kind == "outro":
+            items.append((None, 42.0))
+        elif kind == "interlude":
+            items.append((None, 24.0))
+
+    total_w = sum(w for _, w in items) or 1.0
+    out: list[tuple[float, str]] = []
+    cum = 0.0
+    prev_t = 0.6
+    max_t = max(1.0, duration_sec - 2.0)
+    for ln, w in items:
+        if ln is not None:
+            t = max(prev_t + 0.4, min(max_t, (cum / total_w) * duration_sec - 0.4))
+            out.append((round(t, 2), ln))
+            prev_t = t
+        cum += w
+    return out
+
+
 def _build_music_subtitles(
     title: str,
     style_label: str,
@@ -873,6 +1147,7 @@ def _build_music_subtitles(
     duration_sec: float,
     bpm: Optional[float],
     keyscale: Optional[str],
+    abc_text: str = "",
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Create transcript_lines and paced transcript_raw events so /overlay & YouTube Live look great."""
     meta_parts = [style_label]
@@ -890,15 +1165,13 @@ def _build_music_subtitles(
 
     if singable:
         transcript_lines.extend(singable[:24])
-        # Pace lyric lines evenly across [8% .. 90%] of track duration
-        start_t = min(8.0, duration_sec * 0.08)
-        end_t = max(start_t + 5.0, duration_sec * 0.90)
-        span = max(1.0, end_t - start_t)
-        step = span / max(1, len(singable))
-        for idx, line in enumerate(singable):
+        aligned = _align_lyrics_with_abc(lyrics, abc_text, duration_sec)
+        if not aligned:
+            aligned = _estimate_lyrics_by_structure(lyrics, duration_sec)
+        for t_sec, line in aligned:
             raw_events.append(
                 {
-                    "t": round(start_t + idx * step, 2),
+                    "t": t_sec,
                     "speaker": "♪ LYRICS",
                     "text": line,
                 }
@@ -1271,6 +1544,7 @@ class AceMusicEngine:
             seen = 0
             bpm: Optional[float] = spec.get("bpm_hint")
             keyscale: Optional[str] = None
+            abc_text = ""
             audio_sec = 0.0
             final_status = "running"
             error_msg = ""
@@ -1281,8 +1555,10 @@ class AceMusicEngine:
                         self.client.stop_session(session_id)
                         raise InterruptedError("Stopped during ACE Music generation.")
 
+                    prev_seen = seen
                     page = self.client.get_events(session_id, since=seen)
-                    for ev in page.get("events", []):
+                    evs = page.get("events", [])
+                    for ev in evs:
                         seen = max(seen, int(ev.get("seq", seen)))
                         etype = ev.get("event")
                         if etype == "metadata":
@@ -1291,6 +1567,10 @@ class AceMusicEngine:
                                 bpm = float(md["bpm"])
                             if md.get("keyscale"):
                                 keyscale = str(md["keyscale"])
+                        elif etype == "abc":
+                            txt = ev.get("text")
+                            if isinstance(txt, str) and txt:
+                                abc_text = txt
                         elif etype == "audio":
                             sr = int(ev.get("sample_rate") or 48000)
                             audio_sec = float(ev.get("end", 0)) / float(max(1, sr))
@@ -1307,6 +1587,9 @@ class AceMusicEngine:
                             error_msg = str(ev.get("message", "unknown error"))
 
                     final_status = str(page.get("status", "running"))
+                    # Drain all paged events (ABC score spans multiple pages) before exiting or sleeping
+                    if evs and seen > prev_seen:
+                        continue
                     if final_status in ("complete", "stopped", "failed", "paused"):
                         break
                     time.sleep(1.0)
@@ -1384,6 +1667,7 @@ class AceMusicEngine:
                     duration_sec=final_dur,
                     bpm=bpm,
                     keyscale=keyscale,
+                    abc_text=abc_text,
                 )
                 if spec.get("haru_request"):
                     short_req = spec["haru_request"]
