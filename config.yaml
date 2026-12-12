@@ -67,9 +67,9 @@ dialogue:
   min_segment_sec: 180
   target_segment_sec: 215
   max_segment_sec: 250
-  # Multi-chapter relay: splits long talks into 2 fresh Haru-4B sessions (resetting KV cache cleanly)
+  # Multi-chapter relay (disabled by default; single-session + live repetition guard keeps flow seamless)
   chapter_relay:
-    enabled: true
+    enabled: false
     # Split into 2 chapters whenever target_segment_sec exceeds this single-session safe ceiling (seconds)
     max_single_session_sec: 135
     # Brief natural pause between Part 1 and Part 2 (seconds)
