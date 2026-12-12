@@ -77,6 +77,8 @@ def _render_overlay_html(config: dict, transparent: bool = False) -> str:
   .spk-tag.m {{ background: #7c3aed; }}
   footer {{ display: flex; justify-content: space-between; align-items: center; padding: 8px 36px; background: rgba(11, 15, 26, 0.94); border-top: 1px solid #1e293b; font-size: 0.85rem; color: #94a3b8; }}
   .next-topic {{ color: #60a5fa; font-weight: 600; }}
+  .sync-toast {{ position: fixed; right: 24px; bottom: 48px; padding: 6px 14px; border-radius: 999px; background: rgba(15, 23, 42, 0.92); border: 1px solid #60a5fa; color: #e2e8f0; font-size: 0.85rem; font-weight: 700; opacity: 0; pointer-events: none; transition: opacity 0.2s ease; }}
+  .sync-toast.show {{ opacity: 1; }}
 </style>
 </head>
 <body>
@@ -117,9 +119,40 @@ def _render_overlay_html(config: dict, transparent: bool = False) -> str:
     <div id="nextTopic" class="next-topic"></div>
   </footer>
 </div>
+<div id="syncToast" class="sync-toast"></div>
 <script>
 const HOST_A = {host_a!r};
 const HOST_B = {host_b!r};
+const _qDelay = new URLSearchParams(location.search).get('delay');
+let delayMs = _qDelay !== null
+  ? Math.max(0, Number(_qDelay) * 1000)
+  : Math.max(0, Number(localStorage.getItem('airadio_overlay_delay_ms') || 0));
+const STATE_QUEUE = [];
+let _toastTimer = null;
+function showSyncToast() {{
+  const el = document.getElementById('syncToast');
+  el.textContent = `SYNC DELAY: ${{(delayMs / 1000).toFixed(1)}}s  (←/→ で調整, 0 でリセット)`;
+  el.classList.add('show');
+  clearTimeout(_toastTimer);
+  _toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+}}
+window.addEventListener('keydown', (e) => {{
+  if (e.key === 'ArrowRight' || e.key === '+' || e.key === '=') {{
+    delayMs = Math.min(15000, Math.round(delayMs + 200));
+    localStorage.setItem('airadio_overlay_delay_ms', String(delayMs));
+    showSyncToast();
+  }} else if (e.key === 'ArrowLeft' || e.key === '-') {{
+    delayMs = Math.max(0, Math.round(delayMs - 200));
+    localStorage.setItem('airadio_overlay_delay_ms', String(delayMs));
+    if (delayMs === 0) STATE_QUEUE.length = 0;
+    showSyncToast();
+  }} else if (e.key === '0') {{
+    delayMs = 0;
+    STATE_QUEUE.length = 0;
+    localStorage.setItem('airadio_overlay_delay_ms', '0');
+    showSyncToast();
+  }}
+}});
 function updateClock() {{
   const d = new Date();
   document.getElementById('clock').textContent = d.toTimeString().slice(0, 8);
@@ -138,7 +171,16 @@ async function pollLive() {{
   try {{
     const res = await fetch('/api/live', {{ cache: 'no-store' }});
     if (!res.ok) return;
-    const s = await res.json();
+    const raw = await res.json();
+    let s = raw;
+    if (delayMs > 0) {{
+      const now = performance.now();
+      STATE_QUEUE.push({{ ts: now, state: raw }});
+      while (STATE_QUEUE.length > 1 && (now - STATE_QUEUE[0].ts) >= delayMs) {{
+        STATE_QUEUE.shift();
+      }}
+      s = STATE_QUEUE[0].state;
+    }}
     const pill = document.getElementById('modePill');
     pill.className = 'pill ' + (s.mode || 'fallback');
     pill.textContent = s.mode === 'talk'
@@ -171,11 +213,18 @@ async function pollLive() {{
 
     const aEl = document.getElementById('hostA');
     const bEl = document.getElementById('hostB');
-    aEl.classList.toggle('active', s.active_speaker === HOST_A && s.audio_level > 0.01);
-    bEl.classList.toggle('active', s.active_speaker === HOST_B && s.audio_level > 0.01);
+    const spkNow = String(s.active_speaker || '');
+    const subsAll = s.live_subtitles || [];
+    const latestSpk = subsAll.length ? String(subsAll[subsAll.length - 1].speaker || '') : '';
+    const isAudible = Number(s.audio_level || 0) > 0.008;
+    const isBoth = spkNow.includes(HOST_A) && spkNow.includes(HOST_B);
+    const activeA = isBoth || (spkNow === HOST_A && (isAudible || latestSpk === HOST_A));
+    const activeB = isBoth || (spkNow === HOST_B && (isAudible || latestSpk === HOST_B));
+    aEl.classList.toggle('active', activeA && s.mode === 'talk');
+    bEl.classList.toggle('active', activeB && s.mode === 'talk');
 
     const list = document.getElementById('subList');
-    const subs = (s.live_subtitles || []).slice(-6);
+    const subs = subsAll.slice(-6);
     if (!subs.length) {{
       list.innerHTML = '<div style="color:#64748b;font-size:1.15rem;padding:12px 4px;">音声に合わせてリアルタイム字幕が表示されます...</div>';
     }} else {{
@@ -193,7 +242,7 @@ async function pollLive() {{
     nextEl.textContent = (s.upcoming_topics && s.upcoming_topics.length) ? ('NEXT: ' + s.upcoming_topics[0]) : '';
   }} catch (_e) {{}}
 }}
-setInterval(pollLive, 250);
+setInterval(pollLive, 150);
 pollLive();
 </script>
 </body>

@@ -66,6 +66,7 @@ def _build_live_subtitles(
     cur_t = 0.0
     last_t = -10.0
     active_speaker = ""
+    active_until = -10.0
 
     def _flush() -> None:
         nonlocal cur_speaker, cur_buf
@@ -82,9 +83,7 @@ def _build_live_subtitles(
             break
         spk = str(ev.get("speaker", ""))
         txt = str(ev.get("text", ""))
-        if not txt:
-            continue
-        if txt == " " and cur_speaker == spk:
+        if not txt.strip():
             continue
         need_split = (
             spk != cur_speaker
@@ -100,11 +99,18 @@ def _build_live_subtitles(
         last_t = t
         if spk:
             active_speaker = spk
+            # Single-event cues (opening/wrapup) carry a full sentence at one timestamp;
+            # estimate their spoken duration so the speaker highlight stays lit while they speak.
+            clean_len = len(txt.strip())
+            est_dur = max(1.8, min(12.0, clean_len * 0.17)) if clean_len >= 12 else 1.8
+            active_until = max(active_until, t + est_dur)
 
     _flush()
-    # Clear active speaker if nobody spoke in the last 2.0 seconds
-    if elapsed_sec - last_t > 2.0:
+    # Keep speaker highlight aligned with the latest rendered utterance while within its active window
+    if elapsed_sec > active_until:
         active_speaker = ""
+    elif utterances and not utterances[-1]["speaker"].startswith("♪"):
+        active_speaker = utterances[-1]["speaker"]
     return utterances[-max_items:], active_speaker
 
 
@@ -668,7 +674,7 @@ class RadioStreamer:
                         self.state.current_source_label = topic_source_label
                         self.state.segment_elapsed_sec = 0.0
                         self.state.segment_duration_sec = seg_duration_sec
-                        self.state.active_speaker = host_a
+                        self.state.active_speaker = f"{host_a}＆{host_b}"
                         self.state.live_subtitles = [
                             {"t": 0.0, "speaker": f"{host_a}＆{host_b}", "text": self.station_id_text}
                         ]

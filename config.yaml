@@ -227,7 +227,8 @@ server:
   port: 8000
   station_name: "ハルとミナの、無限ラジオ"
   station_genre: "AI Talk / Japanese"
-  ring_buffer_bytes: 65536
+  # Initial MP3 burst buffer for HTTP listeners (~1.0s at 128kbps for low-latency PC sync; does not affect YouTube RTMP)
+  ring_buffer_bytes: 16384
   # Pause playback (and avoid consuming queue / waking GPU) when listener count is 0
   pause_when_no_listeners: true
   # Seconds to wait after last listener disconnects before pausing
