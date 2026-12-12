@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import random
+import re
 import shutil
 import subprocess
 import tempfile
@@ -264,6 +265,27 @@ def ensure_wrapup_cues(
             chunks.append(ch)
         cues.append((phrase, chunks))
     return cues
+
+
+def _clean_topic_for_speech(title: str, max_chars: int = 55) -> str:
+    """Clean a topic/news headline so TTS reads it naturally without raw symbols or site names."""
+    s = str(title or "").strip()
+    # Drop trailing site/brand suffix after pipe or dash if the main headline is already descriptive
+    for sep in (" | ", "｜", " - ", " — "):
+        if sep in s:
+            head = s.split(sep, 1)[0].strip()
+            if len(head) >= 10:
+                s = head
+    s = re.sub(r"[「」『』【】\[\]（）()]", "", s)
+    s = re.sub(r"\s*[vV][sS]\.?\s*", "と", s)
+    s = s.replace("：", "、").replace(":", "、")
+    s = re.sub(r"[　\s]+", "、", s)
+    s = re.sub(r"、{2,}", "、", s).strip("、")
+    if max_chars > 0 and len(s) > max_chars:
+        cut = s[:max_chars]
+        last_p = max(cut.rfind("、"), cut.rfind("。"))
+        s = cut[:last_p] if last_p >= 20 else cut
+    return s
 
 
 def _synthesize_host_b_cue_frames(
@@ -986,16 +1008,12 @@ class HaruDialogueEngine:
             opening_phrase = ""
             opening_frames: list[np.ndarray] = []
             use_opening_cue = (not fixed_duration) and bool(ocfg.get("enabled", False))
+            defer_host_b = bool(ocfg.get("defer_host_b", True))
+            title_max_chars = int(ocfg.get("title_max_chars", 55))
             if use_opening_cue:
                 templates = [str(t).strip() for t in (ocfg.get("templates") or []) if str(t).strip()]
                 if templates:
-                    clean_title = (
-                        topic.title.replace("「", "")
-                        .replace("」", "")
-                        .replace("　", "、")
-                        .replace(" ", "、")
-                        .strip()
-                    )
+                    clean_title = _clean_topic_for_speech(topic.title, max_chars=title_max_chars)
                     opening_phrase = random.choice(templates).format(topic=clean_title)
                     try:
                         opening_frames = _synthesize_host_b_cue_frames(
@@ -1098,21 +1116,27 @@ class HaruDialogueEngine:
                 session_a = None
                 session_b = None
                 try:
-                    # Start both sessions on the SINGLE loaded Haru-4B model
+                    # Start session_a immediately; optionally defer session_b until opening_cue finishes
+                    # so Mina does not accumulate silent monologue before Haru responds.
                     session_a = self._model.start_dialogue(opts_a, input_sample_rate=sr)
-                    session_b = self._model.start_dialogue(opts_b, input_sample_rate=sr)
-
                     init_a = session_a.pop_frames()
-                    init_b = session_b.pop_frames()
                     prev_a, txt_a = init_a[-1] if init_a else (zero_frame.copy(), "")
-                    prev_b, txt_b = init_b[-1] if init_b else (zero_frame.copy(), "")
                     if use_opening_cue and opening_frames:
+                        if defer_host_b:
+                            prev_b, txt_b = zero_frame.copy(), ""
+                        else:
+                            session_b = self._model.start_dialogue(opts_b, input_sample_rate=sr)
+                            init_b = session_b.pop_frames()
+                            prev_b, txt_b = init_b[-1] if init_b else (zero_frame.copy(), "")
                         frames_a.append(zero_frame.copy())
                         frames_b.append(opening_frames[0])
                         transcript.append(
                             {"t": 0.0, "speaker": host_b_name, "text": opening_phrase, "is_cue": True}
                         )
                     else:
+                        session_b = self._model.start_dialogue(opts_b, input_sample_rate=sr)
+                        init_b = session_b.pop_frames()
+                        prev_b, txt_b = init_b[-1] if init_b else (zero_frame.copy(), "")
                         frames_a.append(prev_a)
                         frames_b.append(prev_b)
                         if txt_a.strip():
@@ -1154,12 +1178,18 @@ class HaruDialogueEngine:
 
                         t_frame = time.perf_counter()
                         out_a = session_a.push_frame(in_a)
-                        out_b = session_b.push_frame(in_b)
+                        if in_opening and defer_host_b:
+                            cur_b, txt_b = zero_frame.copy(), ""
+                        else:
+                            if session_b is None:
+                                session_b = self._model.start_dialogue(opts_b, input_sample_rate=sr)
+                                session_b.pop_frames()
+                            out_b = session_b.push_frame(in_b)
+                            cur_b, txt_b = out_b[-1] if out_b else (zero_frame.copy(), "")
                         dt_ms = (time.perf_counter() - t_frame) * 1000.0
                         pair_times_ms.append(dt_ms)
 
                         cur_a, txt_a = out_a[-1] if out_a else (zero_frame.copy(), "")
-                        cur_b, txt_b = out_b[-1] if out_b else (zero_frame.copy(), "")
 
                         frames_a.append(cur_a)
                         if in_opening:

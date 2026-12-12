@@ -58,31 +58,35 @@ model:
   speech_dll: ""
 
 dialogue:
-  # Natural topic-ending bounds (~3.5-4.0 minutes, before speech density drops off at 240s+)
-  min_segment_sec: 150
-  target_segment_sec: 225
-  max_segment_sec: 270
+  # Natural topic-ending bounds (~2.0-2.5 minutes, staying in Haru-4B's coherent context window)
+  min_segment_sec: 105
+  target_segment_sec: 140
+  max_segment_sec: 170
   # Silence duration (both hosts quiet) after a sentence ending to finish the topic cleanly
   end_silence_sec: 1.5
   # Audio opening cue injected as Host B at t=0 so Host A directly answers the actual topic
   opening_cue:
     enabled: true
+    # Defer starting Host B until the opening cue finishes so Mina doesn't drift during silence
+    defer_host_b: true
+    # Maximum headline characters read aloud in the opening cue
+    title_max_chars: 55
     templates:
-      - "今回のお題は、{topic}です！ハルさん、どう思いますか？"
-      - "続いてのテーマは、{topic}です！ハルさん、どうですか？"
-      - "今回のトークテーマは、{topic}です！ハルさんはどうですか？"
+      - "ハルさん、次のテーマなんだけど、{topic}なんだって！どう思う？"
+      - "ねえハルさん、次は、{topic}について話そうよ！ハルさんはどう？"
+      - "ハルさん、今回のお題は、{topic}だよ！まずどう思った？"
   # Audio wrap-up cue injected as Host B so Host A naturally closes the corner
   wrapup_cue:
     enabled: true
-    # Earliest time (sec) to wait for a sentence-ending pause and inject Mina's wrap-up cue (~3.5-4 min total)
-    trigger_sec: 215
+    # Earliest time (sec) to wait for a sentence-ending pause and inject Mina's wrap-up cue (~2m10s)
+    trigger_sec: 130
     # Maximum extra wait (sec) for a sentence pause before injecting at the next brief gap
-    max_wait_sec: 25
+    max_wait_sec: 18
     # Stop cleanly if Host A stays silent this many seconds after the cue
-    post_cue_silence_sec: 2.0
-    # Maximum seconds to continue after the cue finishes (prevents repetition)
-    post_cue_max_sec: 6.0
-    # Clean, concise reply window in talk_music mode to avoid end-of-context rambling
+    post_cue_silence_sec: 1.8
+    # Maximum seconds to continue after the cue finishes (prevents topic drift / repetition)
+    post_cue_max_sec: 5.0
+    # Clean, concise reply window in talk_music mode so Haru finishes his song intro cleanly
     music_post_cue_max_sec: 6.0
     cache_dir: "assets/cues"
     phrases:
@@ -109,11 +113,11 @@ dialogue:
   quality_check:
     min_speech_ratio: 0.12
     min_chars_per_30s: 15
-    max_repeat_ngram_ratio: 0.45
+    max_repeat_ngram_ratio: 0.35
     # Reject single-speaker monologues (quieter host must have at least this share of spoken chars)
     min_minor_speaker_ratio: 0.15
     # Reject segments where one speaker talks continuously for longer than this without the other responding
-    max_monologue_sec: 75.0
+    max_monologue_sec: 60.0
     # Reject segments containing any continuous dead-air silence longer than this (seconds)
     max_silence_sec: 12.0
 
@@ -140,7 +144,7 @@ hosts:
     backchannel: "mid"
     other_name: "ミナ"
     relationship: "長年一緒にラジオ番組を続けている仲の良い相棒"
-    situation_template: "ラジオ番組の本編トーク中（オープニング挨拶はすでに終了済み）。今回のお題「{topic}」（{detail}）について、挨拶や番組紹介をやり直さず、そのまま具体的なエピソードや感想を掘り下げて楽しく雑談している。"
+    situation_template: "仲の良い2人のラジオ番組。今回のお題「{topic}」（{detail}）について、自分の体験や感想を交えながら楽しく語り合っている。"
     # Higher eop_bias makes Haru initiate speaking and break pauses first
     eop_bias: 0.6
     pan: -0.25
@@ -155,7 +159,7 @@ hosts:
     backchannel: "high"
     other_name: "ハル"
     relationship: "長年一緒にラジオ番組を続けている仲の良い相棒"
-    situation_template: "ラジオ番組の本編トーク中（オープニング挨拶はすでに終了済み）。今回のお題「{topic}」（{detail}）について、挨拶や番組紹介をやり直さず、そのまま具体的なエピソードや感想を掘り下げて楽しく雑談している。"
+    situation_template: "仲の良い2人のラジオ番組。今回のお題「{topic}」（{detail}）について、ハルの話に楽しく相槌を打ち、感想や質問で話題を広げている。"
     eop_bias: 0.1
     pan: 0.25
 
