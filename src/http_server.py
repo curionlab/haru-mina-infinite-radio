@@ -46,6 +46,7 @@ def _render_overlay_html(config: dict, transparent: bool = False) -> str:
   .left-head, .right-head {{ display: flex; align-items: center; gap: 16px; }}
   .pill {{ padding: 5px 14px; border-radius: 999px; font-weight: 700; font-size: 0.95rem; background: #d97706; color: #fff; }}
   .pill.talk {{ background: #dc2626; }}
+  .pill.music {{ background: #7c3aed; }}
   .pill.paused {{ background: #64748b; }}
   .station {{ font-size: 1.4rem; font-weight: 700; letter-spacing: 0.02em; }}
   .ai-badge {{ padding: 5px 14px; border-radius: 999px; font-size: 0.9rem; font-weight: 700; background: #1e3a8a; border: 1px solid #60a5fa; color: #dbeafe; }}
@@ -65,6 +66,7 @@ def _render_overlay_html(config: dict, transparent: bool = False) -> str:
   .prog-row {{ display: flex; align-items: center; gap: 14px; margin-top: 12px; }}
   .prog-track {{ flex: 1; height: 6px; border-radius: 3px; background: #334155; overflow: hidden; }}
   .prog-fill {{ height: 100%; width: 0%; background: #3b82f6; transition: width 0.25s linear; }}
+  .prog-fill.music {{ background: linear-gradient(90deg, #8b5cf6, #ec4899); }}
   .prog-time {{ flex-shrink: 0; font-size: 0.9rem; font-weight: 700; color: #cbd5e1; font-variant-numeric: tabular-nums; }}
   .sub-box {{ flex: 1; display: flex; flex-direction: column; background: rgba(15, 23, 42, 0.9); border: 1px solid #334155; border-radius: 14px; padding: 14px 22px; min-height: 0; overflow: hidden; }}
   .sub-list {{ flex: 1; display: flex; flex-direction: column; justify-content: flex-end; gap: 10px; margin-top: 10px; overflow: hidden; }}
@@ -72,6 +74,7 @@ def _render_overlay_html(config: dict, transparent: bool = False) -> str:
   .sub-row.latest {{ background: rgba(30, 41, 59, 0.98); border: 1px solid #475569; color: #fff; font-weight: 700; font-size: 1.35rem; }}
   .spk-tag {{ flex-shrink: 0; min-width: 72px; text-align: center; padding: 3px 10px; border-radius: 8px; font-size: 0.95rem; font-weight: 700; color: #fff; background: #2563eb; }}
   .spk-tag.b {{ background: #db2777; }}
+  .spk-tag.m {{ background: #7c3aed; }}
   footer {{ display: flex; justify-content: space-between; align-items: center; padding: 8px 36px; background: rgba(11, 15, 26, 0.94); border-top: 1px solid #1e293b; font-size: 0.85rem; color: #94a3b8; }}
   .next-topic {{ color: #60a5fa; font-weight: 600; }}
 </style>
@@ -105,7 +108,7 @@ def _render_overlay_html(config: dict, transparent: bool = False) -> str:
       </div>
     </section>
     <section class="sub-box">
-      <div class="label" style="color:#94a3b8;">LIVE TRANSCRIPT — リアルタイム字幕</div>
+      <div id="subLabel" class="label" style="color:#94a3b8;">LIVE TRANSCRIPT — リアルタイム字幕</div>
       <div id="subList" class="sub-list"></div>
     </section>
   </main>
@@ -138,8 +141,17 @@ async function pollLive() {{
     const s = await res.json();
     const pill = document.getElementById('modePill');
     pill.className = 'pill ' + (s.mode || 'fallback');
-    pill.textContent = s.mode === 'talk' ? '● ON AIR' : (s.mode === 'paused' ? '● PAUSED' : '● STANDBY');
-    document.getElementById('topicLabel').textContent = s.mode === 'talk' ? 'NOW TALKING — トークテーマ' : 'INTERMISSION — 番組準備中';
+    pill.textContent = s.mode === 'talk'
+      ? '● ON AIR'
+      : (s.mode === 'music' ? '♪ ON AIR · MUSIC' : (s.mode === 'paused' ? '● PAUSED' : '● STANDBY'));
+    document.getElementById('topicLabel').textContent = s.mode === 'talk'
+      ? 'NOW TALKING — トークテーマ'
+      : (s.mode === 'music' ? 'NOW PLAYING — AI生成ミュージック (ACE Music V1 Flash)' : 'INTERMISSION — 番組準備中');
+    document.getElementById('subLabel').textContent = s.mode === 'music'
+      ? 'LYRICS & TRACK INFO — 歌詞・楽曲情報'
+      : 'LIVE TRANSCRIPT — リアルタイム字幕';
+    const progFill = document.getElementById('progFill');
+    progFill.classList.toggle('music', s.mode === 'music');
     const srcEl = document.getElementById('sourceBadge');
     if (s.current_source_label) {{
       srcEl.textContent = s.current_source_label;
@@ -170,9 +182,10 @@ async function pollLive() {{
       list.innerHTML = subs.map((item, idx) => {{
         const isLatest = idx === subs.length - 1;
         const isB = item.speaker === HOST_B;
+        const isM = (item.speaker || '').startsWith('♪');
         const spk = (item.speaker || '').replace(/</g, '&lt;');
         const txt = (item.text || '').replace(/</g, '&lt;');
-        return `<div class="sub-row ${{isLatest ? 'latest' : ''}}"><span class="spk-tag ${{isB ? 'b' : ''}}">${{spk}}</span><span>${{txt}}</span></div>`;
+        return `<div class="sub-row ${{isLatest ? 'latest' : ''}}"><span class="spk-tag ${{isM ? 'm' : (isB ? 'b' : '')}}">${{spk}}</span><span>${{txt}}</span></div>`;
       }}).join('');
     }}
 
@@ -283,6 +296,8 @@ def create_app(
 
     async def handle_status(request: web.Request) -> web.Response:
         status = streamer.get_status(producer_status=producer_status_fn())
+        status["program_mode"] = str(config.get("program", {}).get("mode", "talk"))
+        status["music_style"] = str(config.get("music", {}).get("style", "mix"))
         status["youtube_status"] = youtube_status_fn() if youtube_status_fn else "off"
         accept = request.headers.get("Accept", "")
         if request.query.get("format") == "json" or (

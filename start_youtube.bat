@@ -38,7 +38,7 @@ echo        - LAN 音声配信   : http://127.0.0.1:8000/radio.mp3
 echo        停止するには Ctrl+C を押してください。
 echo.
 
-".\.venv\Scripts\python.exe" -m src.main --serve --youtube
+".\.venv\Scripts\python.exe" -m src.main --serve --youtube %*
 set "EXIT_CODE=%ERRORLEVEL%"
 
 echo.

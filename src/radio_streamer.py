@@ -125,6 +125,9 @@ class RadioStreamer:
         self.station_id_enabled = bool(sid_cfg.get("enabled", False))
         self.station_id_text = str(sid_cfg.get("text", "ハルミナ無限ラジオ！")).strip()
         self.station_id_wav = base_dir / str(sid_cfg.get("cache_dir", "assets/cues")) / "station_id.wav"
+        mcfg = config.get("music", {})
+        self.station_id_before_music = bool(mcfg.get("play_station_id_before_music", False))
+        self.program_mode = str(config.get("program", {}).get("mode", "talk")).strip().lower()
         self.queue_dir = base_dir / qcfg.get("dir", "queue")
         self.logs_dir = base_dir / lcfg.get("dir", "logs")
         self.keep_transcripts = int(lcfg.get("keep_transcripts", 20))
@@ -155,6 +158,10 @@ class RadioStreamer:
         self._pcm_sinks_lock = threading.Lock()
         self._upcoming_cache: list[str] = []
         self._upcoming_cache_ts: float = 0.0
+        self._current_wav_name: str = ""
+        self._current_segment_kind: Optional[str] = None
+        self._last_played_kind: Optional[str] = None
+        self._last_played_talk_id: str = ""
 
     def start(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -274,24 +281,57 @@ class RadioStreamer:
             sink_count = len(self._pcm_sinks)
         return len(self._subscribers) + sink_count
 
+    def _ordered_upcoming_wavs(self) -> list[Path]:
+        """Return queued WAVs excluding the currently playing file, with the actual NEXT track first."""
+        queued = [p for p in self._list_queued_wavs() if p.name != self._current_wav_name]
+        if not queued:
+            return []
+        if self.program_mode == "music":
+            return [p for p in queued if self._segment_kind(p) == "music"]
+        if self.program_mode == "talk":
+            return [p for p in queued if self._segment_kind(p) == "talk"]
+        # talk_music: put the exact next track (paired music after talk, or next talk after music) at index 0
+        cur_kind = self._current_segment_kind or self._last_played_kind
+        cur_talk_id = Path(self._current_wav_name).stem if (self._current_wav_name and cur_kind == "talk") else self._last_played_talk_id
+        first: Optional[Path] = None
+        if cur_kind == "talk":
+            if cur_talk_id:
+                for p in queued:
+                    k, paired = self._segment_meta(p)
+                    if k == "music" and paired == cur_talk_id:
+                        first = p
+                        break
+            if first is None:
+                for p in queued:
+                    if self._segment_kind(p) == "music":
+                        first = p
+                        break
+        elif cur_kind == "music":
+            for p in queued:
+                if self._segment_kind(p) == "talk":
+                    first = p
+                    break
+        if first is not None:
+            return [first] + [p for p in queued if p != first]
+        return queued
+
+    def _title_for_wav(self, wav: Path) -> str:
+        meta_file = wav.with_suffix(".json")
+        if meta_file.exists():
+            try:
+                with open(meta_file, "r", encoding="utf-8") as f:
+                    m = json.load(f)
+                return str(m.get("topic", {}).get("title", wav.stem))
+            except Exception:
+                pass
+        return wav.stem
+
     def get_live_state(self) -> dict[str, Any]:
         """Fast lock-protected snapshot of live broadcast state & synced subtitles."""
         now = time.monotonic()
-        if now - self._upcoming_cache_ts > 3.0:
-            queued_files = self._list_queued_wavs()
-            upcoming: list[str] = []
-            for wav in queued_files[:3]:
-                meta_file = wav.with_suffix(".json")
-                if meta_file.exists():
-                    try:
-                        with open(meta_file, "r", encoding="utf-8") as f:
-                            m = json.load(f)
-                        upcoming.append(m.get("topic", {}).get("title", wav.stem))
-                    except Exception:
-                        upcoming.append(wav.stem)
-                else:
-                    upcoming.append(wav.stem)
-            self._upcoming_cache = upcoming
+        if now - self._upcoming_cache_ts > 2.0:
+            queued_files = self._ordered_upcoming_wavs()
+            self._upcoming_cache = [self._title_for_wav(w) for w in queued_files[:3]]
             self._upcoming_cache_ts = now
 
         with self._state_lock:
@@ -312,19 +352,8 @@ class RadioStreamer:
             }
 
     def get_status(self, producer_status: str = "") -> dict[str, Any]:
-        queued_files = self._list_queued_wavs()
-        upcoming: list[str] = []
-        for wav in queued_files:
-            meta_file = wav.with_suffix(".json")
-            if meta_file.exists():
-                try:
-                    with open(meta_file, "r", encoding="utf-8") as f:
-                        m = json.load(f)
-                    upcoming.append(m.get("topic", {}).get("title", wav.stem))
-                except Exception:
-                    upcoming.append(wav.stem)
-            else:
-                upcoming.append(wav.stem)
+        queued_files = self._ordered_upcoming_wavs()
+        upcoming = [self._title_for_wav(w) for w in queued_files]
 
         with self._state_lock:
             return {
@@ -351,6 +380,57 @@ class RadioStreamer:
             for p in self.queue_dir.iterdir()
             if p.is_file() and p.suffix == ".wav" and not p.name.endswith(".tmp.wav")
         )
+
+    def _segment_meta(self, wav_path: Path) -> tuple[str, str]:
+        """Return (segment_type, paired_talk_id) for a queued WAV."""
+        meta_path = wav_path.with_suffix(".json")
+        if meta_path.exists():
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                kind = str(data.get("segment_type", "talk")).strip().lower()
+                if kind not in ("talk", "music"):
+                    kind = "talk"
+                paired = str(data.get("paired_talk_id", "")).strip()
+                return kind, paired
+            except Exception:
+                pass
+        return "talk", ""
+
+    def _segment_kind(self, wav_path: Path) -> str:
+        return self._segment_meta(wav_path)[0]
+
+    def _pick_next_queued_wav(self, queued: list[Path]) -> Optional[Path]:
+        """Select the next WAV to air based on program_mode (talk / music / talk_music)."""
+        if not queued:
+            return None
+        if self.program_mode == "music":
+            for p in queued:
+                if self._segment_kind(p) == "music":
+                    return p
+            return None
+        if self.program_mode == "talk":
+            for p in queued:
+                if self._segment_kind(p) == "talk":
+                    return p
+            return None
+        # talk_music: alternate talk <-> music, strictly matching paired_talk_id after a talk
+        if self._last_played_kind == "talk":
+            if self._last_played_talk_id:
+                for p in queued:
+                    kind, paired = self._segment_meta(p)
+                    if kind == "music" and paired == self._last_played_talk_id:
+                        return p
+            preferred = "music"
+        elif self._last_played_kind == "music":
+            preferred = "talk"
+        else:
+            start_with = str(self.config.get("program", {}).get("start_with", "talk")).strip().lower()
+            preferred = "music" if start_with == "music" else "talk"
+        for p in queued:
+            if self._segment_kind(p) == preferred:
+                return p
+        return queued[0]
 
     def _ensure_ambient_pcm(self) -> bytes:
         """Generate a 20-second gentle ambient drone loop via FFmpeg if no BGM files exist."""
@@ -527,12 +607,13 @@ class RadioStreamer:
                 if self._stop_event.is_set():
                     return
             queued = self._list_queued_wavs()
-            if queued:
-                wav_path = queued[0]
+            wav_path = self._pick_next_queued_wav(queued)
+            if wav_path is not None:
                 meta_path = wav_path.with_suffix(".json")
                 topic_title = wav_path.stem
                 topic_detail = ""
                 topic_source_label = ""
+                segment_type = "talk"
                 transcript_lines: list[str] = []
                 transcript_raw: list[dict[str, Any]] = []
                 seg_duration_sec = 0.0
@@ -540,6 +621,9 @@ class RadioStreamer:
                     try:
                         with open(meta_path, "r", encoding="utf-8") as f:
                             meta = json.load(f)
+                        segment_type = str(meta.get("segment_type", "talk")).strip().lower()
+                        if segment_type not in ("talk", "music"):
+                            segment_type = "talk"
                         tmeta = meta.get("topic", {})
                         topic_title = tmeta.get("title", topic_title)
                         topic_detail = tmeta.get("detail", "")
@@ -554,18 +638,30 @@ class RadioStreamer:
                                 topic_source_label = f"出典: {src_name}"
                             elif domain:
                                 topic_source_label = f"出典: {domain}"
+                        elif src_raw.startswith("acemusic:"):
+                            src_name = str(tmeta.get("source_name", "")).strip()
+                            topic_source_label = src_name or "ACE Music V1 Flash"
                         transcript_lines = meta.get("transcript_lines", [])
                         transcript_raw = meta.get("transcript_raw", [])
                         seg_duration_sec = float(meta.get("duration_sec", 0.0))
                     except Exception:
                         pass
 
-                # Play voice Station ID bumper ("ハルとミナの、無限ラジオ") cleanly before each topic
-                if self.station_id_enabled and self.station_id_wav.exists():
+                self._current_wav_name = wav_path.name
+                self._current_segment_kind = segment_type
+                self._upcoming_cache_ts = 0.0
+
+                # Play voice Station ID bumper cleanly before talk segments (and optionally before music)
+                play_sid = (
+                    self.station_id_enabled
+                    and self.station_id_wav.exists()
+                    and (segment_type == "talk" or self.station_id_before_music)
+                )
+                if play_sid:
                     host_a = self.config.get("hosts", {}).get("host_a", {}).get("name", "ハル")
                     host_b = self.config.get("hosts", {}).get("host_b", {}).get("name", "ミナ")
                     with self._state_lock:
-                        self.state.mode = "talk"
+                        self.state.mode = segment_type
                         self.state.current_topic = topic_title
                         self.state.current_detail = topic_detail
                         self.state.current_source_label = topic_source_label
@@ -589,7 +685,7 @@ class RadioStreamer:
                         logger.warning("Failed to play station ID %s: %s", self.station_id_wav, exc)
 
                 with self._state_lock:
-                    self.state.mode = "talk"
+                    self.state.mode = segment_type
                     self.state.current_topic = topic_title
                     self.state.current_detail = topic_detail
                     self.state.current_source_label = topic_source_label
@@ -608,7 +704,7 @@ class RadioStreamer:
                     )
                     self.state.recent_transcripts = self.state.recent_transcripts[:5]
 
-                logger.info("On Air [TALK]: %s (%s)", topic_title, wav_path.name)
+                logger.info("On Air [%s]: %s (%s)", segment_type.upper(), topic_title, wav_path.name)
                 try:
                     with wave.open(str(wav_path), "rb") as wf:
                         if seg_duration_sec <= 0.0 and wf.getframerate() > 0:
@@ -636,6 +732,12 @@ class RadioStreamer:
                 with self._state_lock:
                     self.state.segments_played += 1
                     self.state.active_speaker = ""
+                self._last_played_kind = segment_type
+                if segment_type == "talk":
+                    self._last_played_talk_id = wav_path.stem
+                self._current_wav_name = ""
+                self._current_segment_kind = None
+                self._upcoming_cache_ts = 0.0
                 self._archive_and_cleanup_segment(wav_path)
             else:
                 # Queue empty -> stream fallback BGM or ambient sound
@@ -677,8 +779,8 @@ class RadioStreamer:
                     try:
                         assert dec.stdout is not None
                         while not self._stop_event.is_set():
-                            # Break smoothly once a talk segment is ready in the queue
-                            if self._list_queued_wavs():
+                            # Break smoothly once a playable segment is ready in the queue
+                            if self._pick_next_queued_wav(self._list_queued_wavs()) is not None:
                                 break
                             data = dec.stdout.read(CHUNK_BYTES)
                             if not data:

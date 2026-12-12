@@ -60,6 +60,7 @@ class GeneratedSegment:
     metrics: SegmentMetrics
     seed_a: int
     seed_b: int
+    haru_song_request: str = ""
 
 
 def query_nvidia_vram_mb() -> Optional[float]:
@@ -202,13 +203,15 @@ def ensure_wrapup_cues(
     base_dir: Path,
     target_sr: int,
     frame_samples: int,
+    phrases_key: str = "phrases",
+    file_prefix: str = "wrapup",
 ) -> list[tuple[str, list[np.ndarray]]]:
     """Ensure cached wrap-up cue WAVs exist and return list of (phrase_text, frame_chunks)."""
     wcfg = config.get("dialogue", {}).get("wrapup_cue", {})
     if not wcfg.get("enabled", False):
         return []
 
-    phrases = [str(p).strip() for p in (wcfg.get("phrases") or []) if str(p).strip()]
+    phrases = [str(p).strip() for p in (wcfg.get(phrases_key) or []) if str(p).strip()]
     if not phrases:
         return []
 
@@ -225,8 +228,8 @@ def ensure_wrapup_cues(
 
     cues: list[tuple[str, list[np.ndarray]]] = []
     for idx, phrase in enumerate(phrases):
-        wav_path = cache_dir / f"wrapup_{idx}.wav"
-        txt_path = cache_dir / f"wrapup_{idx}.txt"
+        wav_path = cache_dir / f"{file_prefix}_{idx}.wav"
+        txt_path = cache_dir / f"{file_prefix}_{idx}.txt"
         need_gen = not wav_path.exists() or wav_path.stat().st_size == 0
         if not need_gen and txt_path.exists():
             if txt_path.read_text(encoding="utf-8").strip() != phrase:
@@ -822,6 +825,7 @@ class HaruDialogueEngine:
         self._lib: Optional[SpeechLibrary] = None
         self._model: Optional[SpeechModel] = None
         self._wrapup_cues: list[tuple[str, list[np.ndarray]]] = []
+        self._music_wrapup_cues: list[tuple[str, list[np.ndarray]]] = []
         self._lock = threading.Lock()
 
     def load(self) -> None:
@@ -882,9 +886,24 @@ class HaruDialogueEngine:
             )
             if self._wrapup_cues:
                 logger.info("Loaded %d wrap-up audio cue(s) for natural corner endings.", len(self._wrapup_cues))
+            if str(self.config.get("program", {}).get("mode", "talk")).strip().lower() == "talk_music":
+                self._music_wrapup_cues = ensure_wrapup_cues(
+                    self.config,
+                    self.base_dir,
+                    target_sr=self._model.sample_rate,
+                    frame_samples=self._model.frame_samples,
+                    phrases_key="music_phrases",
+                    file_prefix="wrapup_music",
+                )
+                if self._music_wrapup_cues:
+                    logger.info(
+                        "Loaded %d music-handoff cue(s) so Haru can announce the next song.",
+                        len(self._music_wrapup_cues),
+                    )
         except Exception as exc:
             logger.warning("Failed to prepare wrap-up audio cues (will use silence-only ending): %s", exc)
             self._wrapup_cues = []
+            self._music_wrapup_cues = []
 
     def close(self) -> None:
         if self._model is not None:
@@ -933,6 +952,7 @@ class HaruDialogueEngine:
         keep_raw: bool = False,
         stop_event: Optional[threading.Event] = None,
         progress_cb: Optional[Any] = None,
+        next_is_music: bool = False,
     ) -> GeneratedSegment:
         """Generate one 2-speaker corner, verify quality (with retries), and master to WAV."""
         with self._lock:
@@ -995,11 +1015,18 @@ class HaruDialogueEngine:
                 else:
                     use_opening_cue = False
 
-            use_wrapup_cue = (not fixed_duration) and bool(wcfg.get("enabled", False)) and bool(self._wrapup_cues)
+            active_wrapup_pool = (
+                self._music_wrapup_cues if (next_is_music and self._music_wrapup_cues) else self._wrapup_cues
+            )
+            use_wrapup_cue = (not fixed_duration) and bool(wcfg.get("enabled", False)) and bool(active_wrapup_pool)
             cue_trigger_sec = min(float(wcfg.get("trigger_sec", 120.0)), max_dur - 15.0)
             cue_max_wait_sec = float(wcfg.get("max_wait_sec", 25.0))
             post_cue_silence_sec = float(wcfg.get("post_cue_silence_sec", 2.0))
-            post_cue_max_sec = float(wcfg.get("post_cue_max_sec", 6.0))
+            post_cue_max_sec = float(
+                wcfg.get("music_post_cue_max_sec", 10.0)
+                if (next_is_music and self._music_wrapup_cues)
+                else wcfg.get("post_cue_max_sec", 6.0)
+            )
 
             total_frames = max(1, int(round(max_dur * sr / frame_samples)))
             end_silence_frames = max(2, int(round(end_silence_sec / frame_dur_sec)))
@@ -1060,7 +1087,7 @@ class HaruDialogueEngine:
                 max_mono_abort_sec = float(qcfg.get("max_monologue_sec", 0.0)) + 5.0 if float(qcfg.get("max_monologue_sec", 0.0)) > 0.0 else 0.0
                 can_early_abort = (not fixed_duration) and (attempt < max_retries + 1)
 
-                cue_phrase, cue_frames = random.choice(self._wrapup_cues) if use_wrapup_cue else ("", [])
+                cue_phrase, cue_frames = random.choice(active_wrapup_pool) if use_wrapup_cue else ("", [])
                 cue_started_frame: Optional[int] = None
                 cue_idx = 0
                 post_cue_spoke = False
@@ -1364,6 +1391,27 @@ class HaruDialogueEngine:
             # Build readable grouped transcript lines (strip internal is_cue flag for JSON output)
             transcript_clean = [{k: v for k, v in ev.items() if k != "is_cue"} for ev in transcript]
             grouped_lines = format_transcript_lines(transcript_clean)
+
+            # Extract Haru's closing song recommendation when Mina asked for a song
+            haru_song_request = ""
+            if next_is_music:
+                host_a_name = self.config["hosts"]["host_a"]["name"]
+                cue_t = None
+                for ev in reversed(transcript):
+                    if ev.get("is_cue") and float(ev.get("t", 0.0)) > 5.0:
+                        cue_t = float(ev.get("t", 0.0))
+                        break
+                if cue_t is not None:
+                    haru_song_request = "".join(
+                        str(ev.get("text", ""))
+                        for ev in transcript
+                        if ev.get("speaker") == host_a_name
+                        and not ev.get("is_cue")
+                        and float(ev.get("t", 0.0)) >= cue_t
+                    ).strip()
+                    if haru_song_request:
+                        logger.info("Haru's song request for next track: %s", haru_song_request)
+
             meta = {
                 "id": seg_id,
                 "created_at": datetime.now().isoformat(timespec="seconds"),
@@ -1374,6 +1422,7 @@ class HaruDialogueEngine:
                     "source_name": topic.source_name,
                     "source_url": topic.source_url,
                 },
+                "haru_song_request": haru_song_request,
                 "duration_sec": round(actual_dur, 2),
                 "seeds": {"host_a": seed_a, "host_b": seed_b},
                 "metrics": {
@@ -1405,6 +1454,7 @@ class HaruDialogueEngine:
                 metrics=metrics,
                 seed_a=seed_a,
                 seed_b=seed_b,
+                haru_song_request=haru_song_request,
             )
 
 

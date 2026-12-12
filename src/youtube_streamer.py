@@ -122,9 +122,15 @@ class RadioFrameRenderer:
         self.station_name = str(scfg.get("station_name", "ハルとミナの、無限ラジオ"))
         self.host_a_name = str(hcfg.get("host_a", {}).get("name", "ハル"))
         self.host_b_name = str(hcfg.get("host_b", {}).get("name", "ミナ"))
-        self.ai_badge_text = str(
-            yt_cfg.get("ai_disclosure_badge", "ローカルAIによる自動生成ラジオ (Haru-4B)")
-        )
+        prog_mode = str(config.get("program", {}).get("mode", "talk")).strip().lower()
+        default_badge = "ローカルAIによる自動生成ラジオ (Haru-4B)"
+        configured_badge = str(yt_cfg.get("ai_disclosure_badge", default_badge))
+        if configured_badge == default_badge:
+            if prog_mode == "music":
+                configured_badge = "ローカルAIによる自動生成音楽ラジオ (ACE Music V1 Flash)"
+            elif prog_mode == "talk_music":
+                configured_badge = "ローカルAI自動生成ラジオ (Haru-4B + ACE Music)"
+        self.ai_badge_text = configured_badge
         self.ai_footer_text = str(
             yt_cfg.get(
                 "ai_disclosure_footer",
@@ -208,6 +214,9 @@ class RadioFrameRenderer:
         if mode == "talk":
             pill_color = (220, 38, 38)
             pill_label = "● ON AIR"
+        elif mode == "music":
+            pill_color = (124, 58, 237)
+            pill_label = "♪ ON AIR"
         elif mode == "paused":
             pill_color = (100, 116, 139)
             pill_label = "● PAUSED"
@@ -260,8 +269,16 @@ class RadioFrameRenderer:
             width=1,
         )
 
-        label_text = "NOW TALKING — トークテーマ" if mode == "talk" else "INTERMISSION — 番組準備中"
-        draw.text((pad + 22, card_top + 14), label_text, font=self.font_label, fill=(96, 165, 250))
+        if mode == "talk":
+            label_text = "NOW TALKING — トークテーマ"
+            label_color = (96, 165, 250)
+        elif mode == "music":
+            label_text = "NOW PLAYING — AI生成ミュージック"
+            label_color = (192, 132, 252)
+        else:
+            label_text = "INTERMISSION — 番組準備中"
+            label_color = (96, 165, 250)
+        draw.text((pad + 22, card_top + 14), label_text, font=self.font_label, fill=label_color)
 
         # RSS news source attribution badge next to the label (when topic came from RSS)
         if source_label:
@@ -320,7 +337,8 @@ class RadioFrameRenderer:
             ratio = max(0.0, min(1.0, elapsed / duration))
             fill_x = bar_x0 + int((bar_x1 - bar_x0) * ratio)
             if fill_x > bar_x0:
-                draw.rounded_rectangle([(bar_x0, bar_y), (fill_x, bar_y + 5)], radius=3, fill=(59, 130, 246))
+                bar_col = (139, 92, 246) if mode == "music" else (59, 130, 246)
+                draw.rounded_rectangle([(bar_x0, bar_y), (fill_x, bar_y + 5)], radius=3, fill=bar_col)
 
         # --- 3. Live Subtitles / Dialogue Log Box ---
         footer_h = 38
@@ -334,7 +352,8 @@ class RadioFrameRenderer:
             width=1,
         )
 
-        draw.text((pad + 22, sub_top + 12), "LIVE TRANSCRIPT — リアルタイム字幕", font=self.font_label, fill=(148, 163, 184))
+        sub_header = "LYRICS & TRACK INFO — 歌詞・楽曲情報" if mode == "music" else "LIVE TRANSCRIPT — リアルタイム字幕"
+        draw.text((pad + 22, sub_top + 12), sub_header, font=self.font_label, fill=(148, 163, 184))
 
         # Render recent synced utterances (bottom-aligned inside the box so newest is always visible)
         content_top = sub_top + 42
@@ -379,7 +398,8 @@ class RadioFrameRenderer:
             cur_y = content_top
             for spk, lines, is_latest, block_h in selected:
                 is_a = spk == self.host_a_name
-                tag_bg = (37, 99, 235) if is_a else (219, 39, 119)
+                is_m = spk.startswith("♪")
+                tag_bg = (124, 58, 237) if is_m else ((37, 99, 235) if is_a else (219, 39, 119))
                 row_bg = (30, 41, 59) if is_latest else (20, 29, 48)
                 text_col = (255, 255, 255) if is_latest else (203, 213, 225)
                 font_use = self.font_sub_latest if is_latest else self.font_sub

@@ -1,4 +1,50 @@
-# Haru-4B Local Infinite AI Radio Configuration
+# Haru-4B & ACE Music V1 Flash Local Infinite AI Radio Configuration
+
+program:
+  # Broadcast mode:
+  #   "talk"       : Haru-4B 2-host talk radio only (original mode)
+  #   "music"      : Infinite AI music radio powered by ACE Music V1 Flash
+  #   "talk_music" : Alternating Haru & Mina talk corners + ACE Music V1 Flash tracks
+  mode: "talk_music"
+  # Used in "talk_music" mode: how many talk corners and music tracks per cycle
+  talk_count: 1
+  music_count: 1
+  # First segment kind in "talk_music" mode ("talk" or "music")
+  start_with: "talk"
+  # Release GPU VRAM when switching between Haru-4B and ACE Music (recommended for 8-12 GB GPUs like RTX 3080)
+  vram_exclusive: true
+
+music:
+  # Local ACE Music V1 Flash HTTP API address (auto-discovers 23765..23784)
+  api_url: "http://127.0.0.1:23765"
+  # Optional explicit path to acemusic.exe (leave empty to auto-detect from PATH or ~/.local/bin)
+  binary_path: ""
+  # Automatically launch `acemusic service start` when needed
+  auto_start_service: true
+  # Use `--staged` mode when auto-starting acemusic (set true for 8 GB VRAM GPUs)
+  staged: false
+  # Music station style: "mix", "lofi", "citypop", "cafe", "cyber", "jpop", "world", or "custom"
+  style: "mix"
+  # Share of J-Pop (Japanese vocal) tracks when style="mix" (0.0 - 1.0, e.g. 0.6 = 60% J-Pop)
+  jpop_ratio: 0.6
+  # Never reuse ACE Music's built-in benchmark examples.json lyrics (100% original compositions)
+  use_builtin_examples: false
+  # Automatically adapt genre, mood, and BPM to the previous news/talk topic & time of day
+  match_topic_mood: true
+  # Target track length in seconds (240 = ~4 minutes full song)
+  duration_sec: 240
+  # Smooth fade-in and fade-out duration (seconds)
+  fade_sec: 1.2
+  # Play Haru & Mina voice Station ID bumper before music tracks (usually false for seamless music flow)
+  play_station_id_before_music: false
+  # Timeout waiting for acemusic service model load (seconds)
+  startup_timeout_sec: 360
+  # Archive every generated track to this folder (leave empty "" to disable)
+  archive_dir: "F:/ACEMusic"
+  # Archive audio format: "flac" (lossless 48kHz), "mp3", or "wav"
+  archive_format: "flac"
+  # Optional custom track prompts (used when style="custom" or mixed into style="mix")
+  custom_prompts: []
 
 model:
   # Default: haru-4b:q8_0 (~6.62 GB). Switch to "haru-4b:q6_K" (~5.61 GB) if VRAM is tight.
@@ -36,11 +82,18 @@ dialogue:
     post_cue_silence_sec: 2.0
     # Maximum seconds to continue after the cue finishes (prevents repetition)
     post_cue_max_sec: 6.0
+    # Clean, concise reply window in talk_music mode to avoid end-of-context rambling
+    music_post_cue_max_sec: 6.0
     cache_dir: "assets/cues"
     phrases:
       - "ハルさん、そろそろお時間ですね。次の話題にいきましょうか！"
       - "あっという間にお時間ですね。ハルさん、次のテーマにいきましょうか！"
       - "そろそろ次のコーナーのお時間ですね。ハルさん、次のお題にいきましょうか！"
+    # Used automatically in talk_music mode before switching to ACE Music
+    music_phrases:
+      - "ハルさん、そろそろお時間ですね！ここで一曲お届けしましょうか！"
+      - "あっという間ですね！ハルさん、ここで音楽を一曲かけましょうか！"
+      - "そろそろミュージックタイムですね！ハルさん、一曲お聴きいただきましょう！"
   # Legacy fallback duration if max_segment_sec is omitted
   segment_duration_sec: 225
   # Extra margin added to max_seconds so the session never hits out_of_range early

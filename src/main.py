@@ -13,9 +13,9 @@ from pathlib import Path
 
 import yaml
 
+from src.ace_music_producer import ALL_STYLE_KEYS, AceMusicEngine, ProgramProducerWorker
 from src.haru_producer import (
     HaruDialogueEngine,
-    ProducerWorker,
     ensure_station_id,
     ensure_voices,
     format_transcript_lines,
@@ -109,6 +109,23 @@ def cmd_check(config: dict) -> int:
             print(f"[NG] {tool}: not found in PATH")
             ok_all = False
 
+    # 6. ACE Music V1 Flash (optional for talk mode, required for music / talk_music modes)
+    ace = AceMusicEngine(config, BASE_DIR)
+    ace_bin = ace.client.find_binary()
+    if ace_bin:
+        print(f"[OK] acemusic CLI: {ace_bin}")
+    else:
+        print("[INFO] acemusic CLI: not found (needed for --mode music / --mode talk_music)")
+    running_url = ace.client.discover()
+    if running_url:
+        try:
+            info = ace.client.get_info()
+            print(f"[OK] acemusic service: {running_url} (readiness={info.get('readiness')}, backend={info.get('lm_backend')}/{info.get('audio_backend')})")
+        except Exception as exc:
+            print(f"[INFO] acemusic service: {running_url} (info error: {exc})")
+    else:
+        print("[INFO] acemusic service: not running (auto-starts in music / talk_music mode)")
+
     print("=================================================")
     return 0 if ok_all else 1
 
@@ -183,16 +200,62 @@ def cmd_test_youtube_video(config: dict, duration: float) -> int:
     return 0
 
 
+def cmd_test_music(config: dict, duration: float, style: str | None = None) -> int:
+    """Generate one test music track via ACE Music V1 Flash into ./out/."""
+    out_dir = BASE_DIR / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ace = AceMusicEngine(config, BASE_DIR)
+    dur_int = max(15, int(round(duration)))
+    print(f"=== ACE Music V1 Flash Test Track (style={style or ace.default_style}, duration={dur_int}s) ===")
+    seg = ace.generate_track(
+        out_dir=out_dir,
+        style=style,
+        duration_sec=dur_int,
+        progress_cb=lambda msg: print(f"  [ACE Music] {msg}"),
+    )
+    print("\n=== ACE Music Test Track Complete ===")
+    print(f"Title             : {seg.title}")
+    print(f"Style             : {seg.style_label} ({seg.style_id})")
+    print(f"Output WAV (44.1k): {seg.wav_path}")
+    print(f"Metadata JSON     : {seg.meta_path}")
+    print(f"Duration          : {seg.duration_sec:.2f} s")
+    print(f"Total Gen Time    : {seg.gen_sec:.2f} s")
+    if seg.bpm or seg.keyscale:
+        print(f"BPM / Key         : {seg.bpm or '-'} BPM / {seg.keyscale or '-'}")
+    print(f"Session ID / Seed : {seg.session_id} / {seg.seed}")
+    print("=====================================")
+    return 0
+
+
 async def _run_server(config: dict, enable_youtube: bool = False, youtube_key: str = "") -> None:
     from aiohttp import web
 
-    # Prepare voices & Station ID bumper upfront
-    ensure_voices(config, BASE_DIR)
-    ensure_station_id(config, BASE_DIR)
+    mode = str(config.get("program", {}).get("mode", "talk")).strip().lower()
+    if mode not in ("talk", "music", "talk_music"):
+        raise ValueError(f"Unsupported program.mode: {mode!r} (expected talk, music, or talk_music)")
 
-    topic_mgr = TopicManager(config, BASE_DIR)
-    engine = HaruDialogueEngine(config, BASE_DIR)
-    producer = ProducerWorker(engine, topic_mgr, config, BASE_DIR)
+    haru_engine = None
+    topic_mgr = None
+    music_engine = None
+
+    if mode in ("talk", "talk_music"):
+        # Prepare voices & Station ID bumper upfront
+        ensure_voices(config, BASE_DIR)
+        ensure_station_id(config, BASE_DIR)
+        topic_mgr = TopicManager(config, BASE_DIR)
+        haru_engine = HaruDialogueEngine(config, BASE_DIR)
+
+    if mode in ("music", "talk_music"):
+        music_engine = AceMusicEngine(config, BASE_DIR)
+
+    producer = ProgramProducerWorker(
+        mode=mode,
+        config=config,
+        base_dir=BASE_DIR,
+        haru_engine=haru_engine,
+        topic_manager=topic_mgr,
+        music_engine=music_engine,
+    )
     streamer = RadioStreamer(config, BASE_DIR)
 
     yt_cfg = config.get("youtube", {})
@@ -245,7 +308,8 @@ async def _run_server(config: dict, enable_youtube: bool = False, youtube_key: s
         raise
 
     logging.getLogger(__name__).info(
-        "ハルとミナの、無限ラジオ is ON AIR! Stream: http://%s:%d/radio.mp3 | Status: http://%s:%d/status | Overlay: http://%s:%d/overlay",
+        "無限AIラジオ [mode=%s] is ON AIR! Stream: http://%s:%d/radio.mp3 | Status: http://%s:%d/status | Overlay: http://%s:%d/overlay",
+        mode,
         host,
         port,
         host,
@@ -292,10 +356,29 @@ def main() -> int:
     group.add_argument("--check", action="store_true", help="Diagnose environment and dependencies")
     group.add_argument("--serve", action="store_true", help="Start producer and HTTP radio station")
     group.add_argument("--test-segment", action="store_true", help="Generate one test dialogue segment into ./out/")
+    group.add_argument("--test-music", action="store_true", help="Generate one test ACE Music track into ./out/")
     group.add_argument(
         "--test-youtube-video",
         action="store_true",
         help="Render a short local MP4 preview of the YouTube Live stream layout into ./out/youtube_preview.mp4",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["talk", "music", "talk_music"],
+        default=None,
+        help="Broadcast program mode (overrides config.yaml program.mode)",
+    )
+    parser.add_argument(
+        "--music-style",
+        choices=["mix", "custom", *ALL_STYLE_KEYS],
+        default=None,
+        help="ACE Music station style (overrides config.yaml music.style)",
+    )
+    parser.add_argument(
+        "--music-duration",
+        type=int,
+        default=None,
+        help="Target ACE Music track duration in seconds (overrides config.yaml music.duration_sec)",
     )
     parser.add_argument("--duration", type=float, default=30.0, help="Duration in seconds for test commands")
     parser.add_argument("--youtube", action="store_true", help="Enable direct RTMP streaming to YouTube Live Studio")
@@ -318,10 +401,21 @@ def main() -> int:
         cfg_path = BASE_DIR / cfg_path
     config = load_config(cfg_path)
 
+    # Apply CLI overrides for program mode and music settings
+    if args.mode is not None:
+        config.setdefault("program", {})["mode"] = args.mode
+    if args.music_style is not None:
+        config.setdefault("music", {})["style"] = args.music_style
+    if args.music_duration is not None:
+        config.setdefault("music", {})["duration_sec"] = int(args.music_duration)
+
     if args.check:
         return cmd_check(config)
     if args.test_segment:
         return cmd_test_segment(config, duration=args.duration)
+    if args.test_music:
+        dur = float(args.music_duration) if args.music_duration is not None else args.duration
+        return cmd_test_music(config, duration=dur, style=args.music_style)
     if args.test_youtube_video:
         dur = 5.0 if args.duration == 30.0 else args.duration
         return cmd_test_youtube_video(config, duration=dur)

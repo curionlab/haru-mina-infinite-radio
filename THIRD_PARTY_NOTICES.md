@@ -10,6 +10,7 @@ The external AI models, runtime tools, Python dependencies, system fonts, and ne
 | **Haru-4B** (`haru-4b:q8_0`) | 2-speaker full-duplex Japanese dialogue model | https://huggingface.co/higurashi-ai/Haru-4B<br>https://huggingface.co/sakasegawa/Haru-4B-GGUF | Apache License 2.0 | No (downloaded at runtime via `speech pull`) |
 | **Qwen3-TTS-12Hz-0.6B-CustomVoice** (`qwen3-tts-0.6b`) | Local synthesis of preset speaker voices (`dylan` / `ono_anna`), cues, and station ID | https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice | Apache License 2.0 | No (audio is generated locally on first run) |
 | **speech.cpp** (v0.11.0) | GGUF model inference runtime (`speech.exe` / `speech.dll`) | https://github.com/nyosegawa/speech.cpp | MIT License | No (installed separately by user) |
+| **ACE Music V1 Flash** (`acemusic`) | Local AI music generation engine and HTTP service (`music` / `talk_music` modes) | https://github.com/ACE-Music/ACE-Music-V1-Flash | See upstream repository license | No (installed separately by user) |
 | **FFmpeg / FFprobe** | Audio mastering, MP3 encoding, and YouTube RTMP H.264/AAC encoding (invoked as external subprocess) | https://ffmpeg.org | LGPL / GPL (depends on user's build) | No (installed separately by user) |
 
 ## Python Dependencies (Installed via `requirements.txt`)
