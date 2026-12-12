@@ -72,9 +72,9 @@ dialogue:
     # Maximum headline characters read aloud in the opening cue
     title_max_chars: 55
     templates:
-      - "次のテーマなんだけど、{topic}なんだって！どう思う？"
-      - "ねえねえ、次は、{topic}について話そうよ！どうかな？"
-      - "今回のお題は、{topic}だよ！まずどう思った？"
+      - "ハルさん、次のテーマは、{topic}ですね！どう思いますか？"
+      - "ハルさん、続いては、{topic}についてお話ししましょうか！どうですか？"
+      - "ハルさん、今回のお題は、{topic}です！まずどう思いましたか？"
   # Audio wrap-up cue injected as Host B so Host A naturally closes the corner
   wrapup_cue:
     enabled: true
@@ -143,8 +143,8 @@ hosts:
     gender: "male"
     backchannel: "mid"
     other_name: "ミナ"
-    relationship: "長年一緒にラジオ番組を続けている仲の良い相棒"
-    situation_template: "相棒のミナと2人のラジオ番組。今回のお題「{topic}」（{detail}）について、自分の体験や感想を話しながらミナにも楽しく話を振っている。"
+    relationship: "長年一緒に話している仲の良い相棒"
+    situation_template: "相棒のミナと2人で、お題「{topic}」（{detail}）について自分の体験や感想を気さくに語り合っている。"
     # Higher eop_bias makes Haru initiate speaking and break pauses first
     eop_bias: 0.6
     pan: -0.25
@@ -158,8 +158,8 @@ hosts:
     gender: "female"
     backchannel: "high"
     other_name: "ハル"
-    relationship: "長年一緒にラジオ番組を続けている仲の良い相棒"
-    situation_template: "仲の良い2人のラジオ番組。今回のお題「{topic}」（{detail}）について、ハルの話に楽しく相槌を打ち、感想や質問で話題を広げている。"
+    relationship: "長年一緒に話している仲の良い相棒"
+    situation_template: "相棒のハルと2人で、お題「{topic}」（{detail}）について楽しく相槌を打ちながら感想や質問で話題を広げている。"
     eop_bias: 0.1
     pan: 0.25
 
