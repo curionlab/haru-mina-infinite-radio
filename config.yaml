@@ -43,6 +43,11 @@ music:
   archive_dir: "F:/ACEMusic"
   # Archive audio format: "flac" (lossless 48kHz), "mp3", or "wav"
   archive_format: "flac"
+  # Fallback station theme song played whenever a music slot is needed but the queue has no track ready
+  theme_song:
+    enabled: true
+    wav_path: "assets/theme_song.wav"
+    meta_path: "assets/theme_song.json"
   # Optional custom track prompts (used when style="custom" or mixed into style="mix")
   custom_prompts: []
 
@@ -58,10 +63,23 @@ model:
   speech_dll: ""
 
 dialogue:
-  # Natural topic-ending bounds (~2.0-2.5 minutes, staying in Haru-4B's coherent context window)
-  min_segment_sec: 105
-  target_segment_sec: 140
-  max_segment_sec: 170
+  # Total corner length (~3.0-4.0 minutes; split via chapter_relay so Haru-4B never hits late-context drift)
+  min_segment_sec: 180
+  target_segment_sec: 215
+  max_segment_sec: 250
+  # Multi-chapter relay: splits long talks into 2 fresh Haru-4B sessions (resetting KV cache cleanly)
+  chapter_relay:
+    enabled: true
+    # Split into 2 chapters whenever target_segment_sec exceeds this single-session safe ceiling (seconds)
+    max_single_session_sec: 135
+    # Brief natural pause between Part 1 and Part 2 (seconds)
+    gap_sec: 0.4
+    cache_dir: "assets/cues"
+    # Short Host B transition cues to pivot naturally into Part 2 on a fresh KV cache
+    bridge_phrases:
+      - "なるほど、面白いですよね！もう少し掘り下げてみたいんですけど、別の視点から見るとどう思いますか？"
+      - "たしかにそうですよね！ちなみに普段の生活の中だと、ハルさんはどう感じていますか？"
+      - "すごくわかります！もう一歩踏み込んで、何か具体的なエピソードってありますか？"
   # Silence duration (both hosts quiet) after a sentence ending to finish the topic cleanly
   end_silence_sec: 1.5
   # Audio opening cue injected as Host B at t=0 so Host A directly answers the actual topic
@@ -78,10 +96,11 @@ dialogue:
   # Audio wrap-up cue injected as Host B so Host A naturally closes the corner
   wrapup_cue:
     enabled: true
-    # Earliest time (sec) to wait for a sentence-ending pause and inject Mina's wrap-up cue (~2m10s)
-    trigger_sec: 130
+    # Earliest time (sec) to wait for a sentence-ending pause and inject Mina's wrap-up cue
+    # (when chapter_relay splits into 2 chapters, Part 2 triggers automatically near its own end)
+    trigger_sec: 195
     # Maximum extra wait (sec) for a sentence pause before injecting at the next brief gap
-    max_wait_sec: 18
+    max_wait_sec: 20
     # Stop cleanly if Host A stays silent this many seconds after the cue
     post_cue_silence_sec: 1.8
     # Maximum seconds to continue after the cue finishes (prevents topic drift / repetition)

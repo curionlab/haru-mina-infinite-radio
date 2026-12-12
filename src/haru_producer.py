@@ -267,6 +267,122 @@ def ensure_wrapup_cues(
     return cues
 
 
+def ensure_bridge_cues(
+    config: dict,
+    base_dir: Path,
+    target_sr: int,
+    frame_samples: int,
+) -> list[tuple[str, list[np.ndarray]]]:
+    """Ensure cached Part-2 transition cues exist for multi-chapter relay."""
+    rcfg = config.get("dialogue", {}).get("chapter_relay", {})
+    if not rcfg.get("enabled", False):
+        return []
+    phrases = [str(p).strip() for p in (rcfg.get("bridge_phrases") or []) if str(p).strip()]
+    if not phrases:
+        return []
+
+    speech_exe = find_speech_exe()
+    if not speech_exe:
+        logger.warning("speech.exe not found; disabling chapter relay bridge cues.")
+        return []
+
+    vcfg = config.get("voices", {})
+    tts_model = str(vcfg.get("fallback_tts_model", "qwen3-tts-0.6b"))
+    tts_voice = str(vcfg.get("fallback_samples", {}).get("host_b", {}).get("tts_voice", "ono_anna"))
+    cache_dir = base_dir / str(rcfg.get("cache_dir", "assets/cues"))
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    cues: list[tuple[str, list[np.ndarray]]] = []
+    for idx, phrase in enumerate(phrases):
+        wav_path = cache_dir / f"bridge_{idx}.wav"
+        txt_path = cache_dir / f"bridge_{idx}.txt"
+        need_gen = not wav_path.exists() or wav_path.stat().st_size == 0
+        if not need_gen and txt_path.exists():
+            if txt_path.read_text(encoding="utf-8").strip() != phrase:
+                need_gen = True
+        if need_gen:
+            logger.info("Generating cached bridge cue #%d (%s): %s", idx, tts_voice, phrase)
+            cmd = [
+                str(speech_exe),
+                "tts",
+                tts_model,
+                "--voice",
+                tts_voice,
+                "--language",
+                "ja",
+                "--device",
+                "cpu",
+                "-o",
+                str(wav_path),
+                phrase,
+            ]
+            _run_cmd(cmd, f"bridge cue #{idx} TTS")
+            txt_path.write_text(phrase, encoding="utf-8")
+
+        audio = _load_mono_float32(wav_path, target_sr)
+        if len(audio) == 0:
+            continue
+        chunks: list[np.ndarray] = []
+        for off in range(0, len(audio), frame_samples):
+            chunk = audio[off : off + frame_samples]
+            if len(chunk) < frame_samples:
+                padded = np.zeros(frame_samples, dtype=np.float32)
+                padded[: len(chunk)] = chunk
+                chunk = padded
+            chunks.append(chunk)
+        cues.append((phrase, chunks))
+    return cues
+
+
+def _extract_relay_context(transcript: list[dict[str, Any]], max_chars: int = 110) -> str:
+    """Extract a concise snippet of recent non-cue utterances from Part 1 to seed Part 2."""
+    non_cue = [ev for ev in transcript if not ev.get("is_cue") and str(ev.get("text", "")).strip()]
+    if not non_cue:
+        return ""
+    grouped = format_transcript_lines(non_cue)
+    # Pick informative recent utterances (skip tiny backchannels like 'はい。')
+    substantive = []
+    for ln in grouped:
+        body = ln.split(": ", 1)[-1].strip()
+        if len(body) >= 12:
+            substantive.append(body)
+    if not substantive:
+        return ""
+    picked: list[str] = []
+    total = 0
+    for body in reversed(substantive[-6:]):
+        if total + len(body) > max_chars and picked:
+            break
+        picked.append(body)
+        total += len(body)
+    picked.reverse()
+    summary = " ".join(picked).strip()
+    return summary[:max_chars]
+
+
+def _has_live_repetition_drift(
+    transcript: list[dict[str, Any]],
+    now_t: float,
+    window_sec: float = 25.0,
+    max_repeat_ratio: float = 0.38,
+) -> bool:
+    """Detect emerging repetition collapse in the trailing window during generation."""
+    recent_txt = "".join(
+        str(ev.get("text", ""))
+        for ev in transcript
+        if (not ev.get("is_cue")) and (now_t - float(ev.get("t", 0.0))) <= window_sec
+    )
+    compact = "".join(ch for ch in recent_txt if not ch.isspace())
+    if len(compact) < 36:
+        return False
+    ngrams = [compact[i : i + 4] for i in range(len(compact) - 3)]
+    counts = Counter(ngrams)
+    _top_ng, top_cnt = counts.most_common(1)[0]
+    if top_cnt < 5:
+        return False
+    return (top_cnt * 4) / len(compact) > max_repeat_ratio
+
+
 def _clean_topic_for_speech(title: str, max_chars: int = 55) -> str:
     """Clean a topic/news headline so TTS reads it naturally without raw symbols or site names."""
     s = str(title or "").strip()
@@ -871,6 +987,7 @@ class HaruDialogueEngine:
         self._model: Optional[SpeechModel] = None
         self._wrapup_cues: list[tuple[str, list[np.ndarray]]] = []
         self._music_wrapup_cues: list[tuple[str, list[np.ndarray]]] = []
+        self._bridge_cues: list[tuple[str, list[np.ndarray]]] = []
         self._lock = threading.Lock()
 
     def load(self) -> None:
@@ -945,10 +1062,19 @@ class HaruDialogueEngine:
                         "Loaded %d music-handoff cue(s) so Haru can announce the next song.",
                         len(self._music_wrapup_cues),
                     )
+            self._bridge_cues = ensure_bridge_cues(
+                self.config,
+                self.base_dir,
+                target_sr=self._model.sample_rate,
+                frame_samples=self._model.frame_samples,
+            )
+            if self._bridge_cues:
+                logger.info("Loaded %d chapter-relay bridge cue(s) for 3-4 min multi-chapter talks.", len(self._bridge_cues))
         except Exception as exc:
-            logger.warning("Failed to prepare wrap-up audio cues (will use silence-only ending): %s", exc)
+            logger.warning("Failed to prepare wrap-up/bridge audio cues (will use silence-only ending): %s", exc)
             self._wrapup_cues = []
             self._music_wrapup_cues = []
+            self._bridge_cues = []
 
     def close(self) -> None:
         if self._model is not None:
@@ -962,14 +1088,18 @@ class HaruDialogueEngine:
         max_seconds: float,
         seed: int,
         speak_first: bool,
+        situation_override: Optional[str] = None,
     ) -> dict[str, Any]:
         hcfg = self.config["hosts"][host_key]
         dcfg = self.config["dialogue"]
-        clean_detail = _clean_detail_for_situation(topic.detail, topic.title)
-        situation = hcfg["situation_template"].format(
-            topic=topic.title,
-            detail=clean_detail,
-        )
+        if situation_override:
+            situation = situation_override
+        else:
+            clean_detail = _clean_detail_for_situation(topic.detail, topic.title)
+            situation = hcfg["situation_template"].format(
+                topic=topic.title,
+                detail=clean_detail,
+            )
         return {
             "voice": hcfg["voice_name"],
             "language": hcfg.get("language", "ja"),
@@ -990,6 +1120,395 @@ class HaruDialogueEngine:
             "seed": int(seed),
         }
 
+    def _generate_chapter(
+        self,
+        topic: Topic,
+        min_dur: float,
+        target_dur: float,
+        max_dur: float,
+        fixed_duration: bool,
+        opening_phrase: str,
+        opening_frames: list[np.ndarray],
+        defer_host_b: bool,
+        wrapup_pool: list[tuple[str, list[np.ndarray]]],
+        cue_trigger_sec: float,
+        cue_max_wait_sec: float,
+        post_cue_silence_sec: float,
+        post_cue_max_sec: float,
+        stop_event: Optional[threading.Event] = None,
+        progress_cb: Optional[Any] = None,
+        situation_override_a: Optional[str] = None,
+        situation_override_b: Optional[str] = None,
+        chapter_label: str = "",
+    ) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]], SegmentMetrics, int, int, float]:
+        """Generate one continuous Haru-4B dialogue chapter with quality checks, retries, and live drift guard."""
+        assert self._model is not None
+        dcfg = self.config["dialogue"]
+        qcfg = dcfg.get("quality_check", {})
+        end_silence_sec = float(dcfg.get("end_silence_sec", 1.5))
+        max_seconds = max_dur + float(dcfg.get("max_seconds_margin", 15))
+        max_retries = int(dcfg.get("max_retries", 2))
+
+        sr = self._model.sample_rate
+        frame_samples = self._model.frame_samples
+        frame_dur_sec = frame_samples / float(sr)
+
+        use_opening_cue = bool(opening_frames)
+        use_wrapup_cue = (not fixed_duration) and bool(wrapup_pool)
+        total_frames = max(1, int(round(max_dur * sr / frame_samples)))
+        end_silence_frames = max(2, int(round(end_silence_sec / frame_dur_sec)))
+        clean_pause_frames = max(2, int(round(0.8 / frame_dur_sec)))
+        live_repeat_limit = float(qcfg.get("max_repeat_ngram_ratio", 0.35))
+        wrapup_cues = (
+            "次の話題", "次のテーマ", "次のコーナー", "そろそろ", "また次回",
+            "またね", "バイバイ", "おやすみ", "それでは", "ありがとう",
+        )
+        label_suffix = f" [{chapter_label}]" if chapter_label else ""
+
+        best_payload: Optional[tuple] = None
+        attempts = 0
+        last_reason = ""
+
+        for attempt in range(1, max_retries + 2):
+            attempts = attempt
+            if stop_event and stop_event.is_set():
+                raise InterruptedError("Producer stopped during segment generation.")
+
+            seed_a = random.randint(1, 2**31 - 1)
+            seed_b = random.randint(1, 2**31 - 1)
+            opts_a = self._build_host_options(
+                "host_a",
+                topic,
+                max_seconds,
+                seed_a,
+                speak_first=(not use_opening_cue),
+                situation_override=situation_override_a,
+            )
+            opts_b = self._build_host_options(
+                "host_b",
+                topic,
+                max_seconds,
+                seed_b,
+                speak_first=False,
+                situation_override=situation_override_b,
+            )
+
+            logger.info(
+                "Starting corner '%s'%s (%.0f-%.0fs, open_cue=%s, wrap_cue=%s@%.0fs, attempt %d/%d, seeds=%d/%d)",
+                topic.title,
+                label_suffix,
+                min_dur,
+                max_dur,
+                "on" if use_opening_cue else "off",
+                "on" if use_wrapup_cue else "off",
+                cue_trigger_sec,
+                attempt,
+                max_retries + 1,
+                seed_a,
+                seed_b,
+            )
+
+            frames_a: list[np.ndarray] = []
+            frames_b: list[np.ndarray] = []
+            transcript: list[dict[str, Any]] = []
+            pair_times_ms: list[float] = []
+            peak_vram = query_nvidia_vram_mb()
+
+            host_a_name = self.config["hosts"]["host_a"]["name"]
+            host_b_name = self.config["hosts"]["host_b"]["name"]
+
+            silent_streak = 0
+            ended_with_punct = False
+            last_clean_pause_frame: Optional[int] = None
+            natural_end_reason = ""
+            early_abort_reason = ""
+            cur_mono_spk = ""
+            mono_start_sec = 0.0
+            max_silence_abort_sec = float(qcfg.get("max_silence_sec", 0.0)) + 2.0 if float(qcfg.get("max_silence_sec", 0.0)) > 0.0 else 0.0
+            max_mono_abort_sec = float(qcfg.get("max_monologue_sec", 0.0)) + 5.0 if float(qcfg.get("max_monologue_sec", 0.0)) > 0.0 else 0.0
+            can_early_abort = (not fixed_duration) and (attempt < max_retries + 1)
+
+            cue_phrase, cue_frames = random.choice(wrapup_pool) if use_wrapup_cue else ("", [])
+            cue_started_frame: Optional[int] = None
+            cue_idx = 0
+            post_cue_spoke = False
+            post_cue_ended_punct = False
+            zero_frame = np.zeros(frame_samples, dtype=np.float32)
+
+            t_gen_start = time.perf_counter()
+            session_a = None
+            session_b = None
+            try:
+                session_a = self._model.start_dialogue(opts_a, input_sample_rate=sr)
+                init_a = session_a.pop_frames()
+                prev_a, txt_a = init_a[-1] if init_a else (zero_frame.copy(), "")
+                if use_opening_cue and opening_frames:
+                    if defer_host_b:
+                        prev_b, txt_b = zero_frame.copy(), ""
+                    else:
+                        session_b = self._model.start_dialogue(opts_b, input_sample_rate=sr)
+                        init_b = session_b.pop_frames()
+                        prev_b, txt_b = init_b[-1] if init_b else (zero_frame.copy(), "")
+                    frames_a.append(zero_frame.copy())
+                    frames_b.append(opening_frames[0])
+                    transcript.append(
+                        {"t": 0.0, "speaker": host_b_name, "text": opening_phrase, "is_cue": True}
+                    )
+                else:
+                    session_b = self._model.start_dialogue(opts_b, input_sample_rate=sr)
+                    init_b = session_b.pop_frames()
+                    prev_b, txt_b = init_b[-1] if init_b else (zero_frame.copy(), "")
+                    frames_a.append(prev_a)
+                    frames_b.append(prev_b)
+                    if txt_a.strip():
+                        transcript.append({"t": 0.0, "speaker": host_a_name, "text": txt_a})
+                    if txt_b.strip():
+                        transcript.append({"t": 0.0, "speaker": host_b_name, "text": txt_b})
+
+                for idx in range(1, total_frames):
+                    if stop_event and stop_event.is_set():
+                        raise InterruptedError("Producer stopped during frame loop.")
+
+                    t_sec = round(idx * frame_samples / sr, 2)
+                    in_opening = use_opening_cue and idx < len(opening_frames)
+
+                    # Live repetition drift guard: proactively wrap up or pivot before collapse spreads
+                    if (not fixed_duration) and (not in_opening) and cue_started_frame is None and idx % 20 == 0 and t_sec >= 35.0:
+                        if _has_live_repetition_drift(transcript, t_sec, max_repeat_ratio=live_repeat_limit):
+                            if use_wrapup_cue and t_sec >= min_dur * 0.65:
+                                cue_started_frame = idx
+                                cue_idx = 0
+                                transcript.append(
+                                    {"t": t_sec, "speaker": host_b_name, "text": cue_phrase, "is_cue": True}
+                                )
+                                logger.info("Live repetition guard triggered early wrap-up at %.1fs%s", t_sec, label_suffix)
+                            elif (not use_wrapup_cue) and t_sec >= min_dur * 0.65:
+                                natural_end_reason = f"live repetition guard at {t_sec:.1f}s"
+                                break
+
+                    # Trigger Mina's audio wrap-up cue at a clean sentence pause past cue_trigger_sec
+                    if (not in_opening) and use_wrapup_cue and cue_started_frame is None and t_sec >= cue_trigger_sec:
+                        waited = t_sec - cue_trigger_sec
+                        ready_clean = ended_with_punct and silent_streak >= 3
+                        ready_fallback = waited >= cue_max_wait_sec and (silent_streak >= 2 or waited >= cue_max_wait_sec + 3.0)
+                        if ready_clean or ready_fallback:
+                            cue_started_frame = idx
+                            cue_idx = 0
+                            transcript.append(
+                                {"t": t_sec, "speaker": host_b_name, "text": cue_phrase, "is_cue": True}
+                            )
+                            logger.info("Injecting wrap-up cue at %.1fs%s (%s)", t_sec, label_suffix, cue_phrase)
+
+                    in_cue = cue_started_frame is not None and cue_idx < len(cue_frames)
+                    if in_opening:
+                        in_a = opening_frames[idx]
+                        in_b = zero_frame
+                    elif in_cue:
+                        in_a = cue_frames[cue_idx]
+                        in_b = prev_a
+                        cue_idx += 1
+                    else:
+                        in_a = prev_b
+                        in_b = prev_a
+
+                    t_frame = time.perf_counter()
+                    out_a = session_a.push_frame(in_a)
+                    if in_opening and defer_host_b:
+                        cur_b, txt_b = zero_frame.copy(), ""
+                    else:
+                        if session_b is None:
+                            session_b = self._model.start_dialogue(opts_b, input_sample_rate=sr)
+                            session_b.pop_frames()
+                        out_b = session_b.push_frame(in_b)
+                        cur_b, txt_b = out_b[-1] if out_b else (zero_frame.copy(), "")
+                    dt_ms = (time.perf_counter() - t_frame) * 1000.0
+                    pair_times_ms.append(dt_ms)
+
+                    cur_a, txt_a = out_a[-1] if out_a else (zero_frame.copy(), "")
+
+                    frames_a.append(cur_a)
+                    if in_opening:
+                        frames_b.append(opening_frames[idx])
+                    elif in_cue:
+                        frames_b.append(cue_frames[cue_idx - 1])
+                    else:
+                        frames_b.append(cur_b)
+                    if txt_a:
+                        transcript.append({"t": t_sec, "speaker": host_a_name, "text": txt_a})
+                    if txt_b and (not in_cue) and (not in_opening):
+                        transcript.append({"t": t_sec, "speaker": host_b_name, "text": txt_b})
+
+                    prev_a, prev_b = cur_a, cur_b
+
+                    combined_txt = (txt_a + ("" if (in_cue or in_opening) else txt_b)).strip()
+                    if combined_txt:
+                        ended_with_punct = combined_txt.endswith(("。", "！", "？", ".", "!", "?"))
+
+                    rms_a = float(np.sqrt(np.mean(cur_a ** 2)))
+                    rms_b = float(np.sqrt(np.mean(cur_b ** 2)))
+                    if max(rms_a, rms_b) <= 0.008:
+                        silent_streak += 1
+                    else:
+                        silent_streak = 0
+
+                    if cue_started_frame is None and silent_streak >= clean_pause_frames and ended_with_punct:
+                        last_clean_pause_frame = len(frames_a)
+
+                    if can_early_abort and (not in_opening) and cue_started_frame is None:
+                        if max_silence_abort_sec > 0.0 and (silent_streak * frame_dur_sec) > max_silence_abort_sec:
+                            early_abort_reason = f"prolonged dead-air silence ({silent_streak * frame_dur_sec:.1f}s)"
+                            break
+                        if max_mono_abort_sec > 0.0:
+                            spk_now = host_a_name if txt_a.strip() else (host_b_name if txt_b.strip() else "")
+                            if spk_now:
+                                if spk_now != cur_mono_spk:
+                                    cur_mono_spk = spk_now
+                                    mono_start_sec = t_sec
+                                elif (t_sec - mono_start_sec) > max_mono_abort_sec:
+                                    early_abort_reason = f"long monologue by {cur_mono_spk} ({t_sec - mono_start_sec:.1f}s)"
+                                    break
+
+                    if cue_started_frame is not None and not in_cue:
+                        after_cue_s = (idx - (cue_started_frame + len(cue_frames))) * frame_dur_sec
+                        if combined_txt:
+                            post_cue_spoke = True
+                            post_cue_ended_punct = combined_txt.endswith(("。", "！", "？", ".", "!", "?"))
+                        if post_cue_spoke and post_cue_ended_punct and silent_streak >= clean_pause_frames:
+                            natural_end_reason = f"wrap-up cue + 1 reply at {t_sec:.1f}s (+{after_cue_s:.1f}s)"
+                            break
+                        if (not post_cue_spoke) and after_cue_s >= post_cue_silence_sec:
+                            natural_end_reason = f"wrap-up cue + silence at {t_sec:.1f}s (+{after_cue_s:.1f}s)"
+                            break
+                        if after_cue_s >= post_cue_max_sec:
+                            natural_end_reason = f"wrap-up cue + cap at {t_sec:.1f}s (+{after_cue_s:.1f}s)"
+                            break
+                    elif not fixed_duration and not use_wrapup_cue and t_sec >= min_dur:
+                        if silent_streak >= clean_pause_frames:
+                            recent_txt = "".join(
+                                ev["text"] for ev in transcript if t_sec - float(ev["t"]) <= 15.0
+                            )
+                            if any(cue in recent_txt for cue in wrapup_cues):
+                                natural_end_reason = f"wrap-up phrase at {t_sec:.1f}s"
+                                break
+                        if t_sec >= target_dur and silent_streak >= clean_pause_frames and ended_with_punct:
+                            natural_end_reason = f"natural pause at {t_sec:.1f}s"
+                            break
+
+                    if idx % 30 == 0:
+                        vram_now = query_nvidia_vram_mb()
+                        if vram_now is not None:
+                            peak_vram = max(peak_vram or 0.0, vram_now)
+
+                    if idx % 10 == 0 or idx == total_frames - 1:
+                        pct = (idx + 1) * 100.0 / total_frames
+                        avg_ms = sum(pair_times_ms) / len(pair_times_ms)
+                        eta_s = max(0.0, (total_frames - idx - 1) * (avg_ms / 1000.0))
+                        eta_min, eta_rem = divmod(int(round(eta_s)), 60)
+                        eta_str = (
+                            f"あと約{eta_min}分{eta_rem:02d}秒"
+                            if eta_min > 0
+                            else f"あと約{eta_rem}秒"
+                        )
+                        if progress_cb is not None:
+                            progress_cb(idx + 1, total_frames, pct, eta_s, eta_str)
+                        if idx % 50 == 0 or idx == total_frames - 1:
+                            logger.info(
+                                "Progress '%s'%s: %d/%d frames (%.0f%%, avg %.0fms/pair, %s)",
+                                topic.title,
+                                label_suffix,
+                                idx + 1,
+                                total_frames,
+                                pct,
+                                avg_ms,
+                                eta_str,
+                            )
+            finally:
+                if session_b is not None:
+                    session_b.close()
+                if session_a is not None:
+                    session_a.close()
+
+            if early_abort_reason:
+                last_reason = f"early abort: {early_abort_reason}"
+                logger.warning(
+                    "Corner '%s'%s aborted early on attempt %d/%d: %s",
+                    topic.title,
+                    label_suffix,
+                    attempt,
+                    max_retries + 1,
+                    early_abort_reason,
+                )
+                continue
+
+            if not fixed_duration and not natural_end_reason and last_clean_pause_frame is not None:
+                trim_t = last_clean_pause_frame * frame_dur_sec
+                if trim_t >= min_dur and (len(frames_a) - last_clean_pause_frame) * frame_dur_sec <= 35.0:
+                    frames_a = frames_a[:last_clean_pause_frame]
+                    frames_b = frames_b[:last_clean_pause_frame]
+                    transcript = [ev for ev in transcript if float(ev["t"]) <= trim_t]
+                    natural_end_reason = f"trimmed to last sentence pause at {trim_t:.1f}s"
+
+            actual_dur = len(frames_a) * frame_samples / float(sr)
+            if natural_end_reason:
+                logger.info("Corner '%s'%s ended cleanly (%s)", topic.title, label_suffix, natural_end_reason)
+
+            total_gen_sec = time.perf_counter() - t_gen_start
+            audio_a = np.concatenate(frames_a)
+            audio_b = np.concatenate(frames_b)
+
+            ok, reason, speech_ratio = _check_quality(
+                audio_a,
+                audio_b,
+                transcript,
+                actual_dur,
+                {"host_a": opts_a, "host_b": opts_b},
+                qcfg,
+                self.config.get("moderation", {}),
+            )
+
+            arr_ms = np.array(pair_times_ms, dtype=np.float64) if pair_times_ms else np.array([0.0])
+            metrics = SegmentMetrics(
+                frames_generated=len(frames_a),
+                duration_sec=actual_dur,
+                total_gen_sec=total_gen_sec,
+                avg_pair_frame_ms=float(np.mean(arr_ms)),
+                p50_pair_frame_ms=float(np.percentile(arr_ms, 50)),
+                p95_pair_frame_ms=float(np.percentile(arr_ms, 95)),
+                rtf=total_gen_sec / max(0.001, actual_dur),
+                device=self._model.device,
+                peak_vram_mb=peak_vram,
+                speech_ratio=speech_ratio,
+                attempts=attempts,
+            )
+            best_payload = (audio_a, audio_b, transcript, metrics, seed_a, seed_b, actual_dur)
+
+            if ok:
+                logger.info(
+                    "Corner '%s'%s passed quality check (dur=%.1fs, speech_ratio=%.2f, avg=%.1fms/frame-pair, RTF=%.2f)",
+                    topic.title,
+                    label_suffix,
+                    actual_dur,
+                    speech_ratio,
+                    metrics.avg_pair_frame_ms,
+                    metrics.rtf,
+                )
+                break
+
+            last_reason = reason
+            logger.warning(
+                "Corner '%s'%s failed quality check on attempt %d/%d: %s",
+                topic.title,
+                label_suffix,
+                attempt,
+                max_retries + 1,
+                reason,
+            )
+
+        assert best_payload is not None
+        if last_reason and attempts > max_retries:
+            logger.warning("Using last attempt%s despite quality warning: %s", label_suffix, last_reason)
+        return best_payload
+
     def generate_segment(
         self,
         topic: Topic,
@@ -1000,16 +1519,16 @@ class HaruDialogueEngine:
         progress_cb: Optional[Any] = None,
         next_is_music: bool = False,
     ) -> GeneratedSegment:
-        """Generate one 2-speaker corner, verify quality (with retries), and master to WAV."""
+        """Generate one 2-speaker corner (single or 2-chapter KV-reset relay), verify quality, and master to WAV."""
         with self._lock:
             if self._model is None:
                 self.load()
             assert self._model is not None
 
             dcfg = self.config["dialogue"]
-            qcfg = dcfg.get("quality_check", {})
             ocfg = dcfg.get("opening_cue", {})
             wcfg = dcfg.get("wrapup_cue", {})
+            rcfg = dcfg.get("chapter_relay", {})
             fixed_duration = duration_sec is not None
             if fixed_duration:
                 min_dur = float(duration_sec)
@@ -1020,9 +1539,6 @@ class HaruDialogueEngine:
                 max_dur = float(dcfg.get("max_segment_sec", default_dur))
                 min_dur = min(float(dcfg.get("min_segment_sec", 90)), max_dur)
                 target_dur = min(max(min_dur, float(dcfg.get("target_segment_sec", 150))), max_dur)
-            end_silence_sec = float(dcfg.get("end_silence_sec", 1.5))
-            max_seconds = max_dur + float(dcfg.get("max_seconds_margin", 15))
-            max_retries = int(dcfg.get("max_retries", 2))
 
             sr = self._model.sample_rate
             frame_samples = self._model.frame_samples
@@ -1070,336 +1586,144 @@ class HaruDialogueEngine:
                 else wcfg.get("post_cue_max_sec", 6.0)
             )
 
-            total_frames = max(1, int(round(max_dur * sr / frame_samples)))
-            end_silence_frames = max(2, int(round(end_silence_sec / frame_dur_sec)))
-            clean_pause_frames = max(2, int(round(0.8 / frame_dur_sec)))
-            wrapup_cues = (
-                "次の話題", "次のテーマ", "次のコーナー", "そろそろ", "また次回",
-                "またね", "バイバイ", "おやすみ", "それでは", "ありがとう",
-            )
+            relay_enabled = (not fixed_duration) and bool(rcfg.get("enabled", False))
+            max_single_sec = float(rcfg.get("max_single_session_sec", 135.0))
+            use_chapter_relay = relay_enabled and target_dur > max_single_sec
 
-            best_payload: Optional[tuple] = None
-            attempts = 0
-            last_reason = ""
+            if use_chapter_relay:
+                # Split into 2 fresh Haru-4B sessions to keep 3-4 min corners coherent with zero KV drift
+                p1_min = max(45.0, min_dur * 0.48)
+                p1_target = min(max_single_sec - 10.0, target_dur * 0.50)
+                p1_max = min(max_single_sec, max(p1_target + 20.0, max_dur * 0.54))
 
-            for attempt in range(1, max_retries + 2):
-                attempts = attempt
-                if stop_event and stop_event.is_set():
-                    raise InterruptedError("Producer stopped during segment generation.")
+                def _cb_p1(f_idx: int, f_tot: int, pct: float, eta_s: float, eta_str: str) -> None:
+                    if progress_cb is not None:
+                        progress_cb(f_idx, f_tot * 2, pct * 0.5, eta_s * 2.0, f"前半 {eta_str}")
 
-                seed_a = random.randint(1, 2**31 - 1)
-                seed_b = random.randint(1, 2**31 - 1)
-                # When Mina introduces the topic via opening_cue, Haru listens first (speak_first=False)
-                opts_a = self._build_host_options(
-                    "host_a", topic, max_seconds, seed_a, speak_first=(not use_opening_cue)
-                )
-                opts_b = self._build_host_options("host_b", topic, max_seconds, seed_b, speak_first=False)
-
-                logger.info(
-                    "Starting corner '%s' (%.0f-%.0fs, open_cue=%s, wrap_cue=%s@%.0fs, attempt %d/%d, seeds=%d/%d)",
-                    topic.title,
-                    min_dur,
-                    max_dur,
-                    "on" if use_opening_cue else "off",
-                    "on" if use_wrapup_cue else "off",
-                    cue_trigger_sec,
-                    attempt,
-                    max_retries + 1,
-                    seed_a,
-                    seed_b,
+                a1, b1, tr1, m1, seed_a, seed_b, dur1 = self._generate_chapter(
+                    topic=topic,
+                    min_dur=p1_min,
+                    target_dur=p1_target,
+                    max_dur=p1_max,
+                    fixed_duration=False,
+                    opening_phrase=opening_phrase if use_opening_cue else "",
+                    opening_frames=opening_frames if use_opening_cue else [],
+                    defer_host_b=defer_host_b,
+                    wrapup_pool=[],
+                    cue_trigger_sec=p1_max,
+                    cue_max_wait_sec=cue_max_wait_sec,
+                    post_cue_silence_sec=post_cue_silence_sec,
+                    post_cue_max_sec=post_cue_max_sec,
+                    stop_event=stop_event,
+                    progress_cb=_cb_p1 if progress_cb else None,
+                    chapter_label="Part 1/2",
                 )
 
-                frames_a: list[np.ndarray] = []
-                frames_b: list[np.ndarray] = []
-                transcript: list[dict[str, Any]] = []
-                pair_times_ms: list[float] = []
-                peak_vram = query_nvidia_vram_mb()
-
-                host_a_name = self.config["hosts"]["host_a"]["name"]
-                host_b_name = self.config["hosts"]["host_b"]["name"]
-
-                silent_streak = 0
-                ended_with_punct = False
-                last_clean_pause_frame: Optional[int] = None
-                natural_end_reason = ""
-                early_abort_reason = ""
-                cur_mono_spk = ""
-                mono_start_sec = 0.0
-                max_silence_abort_sec = float(qcfg.get("max_silence_sec", 0.0)) + 2.0 if float(qcfg.get("max_silence_sec", 0.0)) > 0.0 else 0.0
-                max_mono_abort_sec = float(qcfg.get("max_monologue_sec", 0.0)) + 5.0 if float(qcfg.get("max_monologue_sec", 0.0)) > 0.0 else 0.0
-                can_early_abort = (not fixed_duration) and (attempt < max_retries + 1)
-
-                cue_phrase, cue_frames = random.choice(active_wrapup_pool) if use_wrapup_cue else ("", [])
-                cue_started_frame: Optional[int] = None
-                cue_idx = 0
-                post_cue_spoke = False
-                post_cue_ended_punct = False
-                zero_frame = np.zeros(frame_samples, dtype=np.float32)
-
-                t_gen_start = time.perf_counter()
-                session_a = None
-                session_b = None
-                try:
-                    # Start session_a immediately; optionally defer session_b until opening_cue finishes
-                    # so Mina does not accumulate silent monologue before Haru responds.
-                    session_a = self._model.start_dialogue(opts_a, input_sample_rate=sr)
-                    init_a = session_a.pop_frames()
-                    prev_a, txt_a = init_a[-1] if init_a else (zero_frame.copy(), "")
-                    if use_opening_cue and opening_frames:
-                        if defer_host_b:
-                            prev_b, txt_b = zero_frame.copy(), ""
-                        else:
-                            session_b = self._model.start_dialogue(opts_b, input_sample_rate=sr)
-                            init_b = session_b.pop_frames()
-                            prev_b, txt_b = init_b[-1] if init_b else (zero_frame.copy(), "")
-                        frames_a.append(zero_frame.copy())
-                        frames_b.append(opening_frames[0])
-                        transcript.append(
-                            {"t": 0.0, "speaker": host_b_name, "text": opening_phrase, "is_cue": True}
-                        )
-                    else:
-                        session_b = self._model.start_dialogue(opts_b, input_sample_rate=sr)
-                        init_b = session_b.pop_frames()
-                        prev_b, txt_b = init_b[-1] if init_b else (zero_frame.copy(), "")
-                        frames_a.append(prev_a)
-                        frames_b.append(prev_b)
-                        if txt_a.strip():
-                            transcript.append({"t": 0.0, "speaker": host_a_name, "text": txt_a})
-                        if txt_b.strip():
-                            transcript.append({"t": 0.0, "speaker": host_b_name, "text": txt_b})
-
-                    for idx in range(1, total_frames):
-                        if stop_event and stop_event.is_set():
-                            raise InterruptedError("Producer stopped during frame loop.")
-
-                        t_sec = round(idx * frame_samples / sr, 2)
-                        in_opening = use_opening_cue and idx < len(opening_frames)
-
-                        # Trigger Mina's audio wrap-up cue at a clean sentence pause past cue_trigger_sec
-                        if (not in_opening) and use_wrapup_cue and cue_started_frame is None and t_sec >= cue_trigger_sec:
-                            waited = t_sec - cue_trigger_sec
-                            ready_clean = ended_with_punct and silent_streak >= 3
-                            ready_fallback = waited >= cue_max_wait_sec and (silent_streak >= 2 or waited >= cue_max_wait_sec + 3.0)
-                            if ready_clean or ready_fallback:
-                                cue_started_frame = idx
-                                cue_idx = 0
-                                transcript.append(
-                                    {"t": t_sec, "speaker": host_b_name, "text": cue_phrase, "is_cue": True}
-                                )
-                                logger.info("Injecting wrap-up cue at %.1fs (%s)", t_sec, cue_phrase)
-
-                        in_cue = cue_started_frame is not None and cue_idx < len(cue_frames)
-                        if in_opening:
-                            in_a = opening_frames[idx]
-                            in_b = zero_frame
-                        elif in_cue:
-                            in_a = cue_frames[cue_idx]
-                            in_b = prev_a
-                            cue_idx += 1
-                        else:
-                            in_a = prev_b
-                            in_b = prev_a
-
-                        t_frame = time.perf_counter()
-                        out_a = session_a.push_frame(in_a)
-                        if in_opening and defer_host_b:
-                            cur_b, txt_b = zero_frame.copy(), ""
-                        else:
-                            if session_b is None:
-                                session_b = self._model.start_dialogue(opts_b, input_sample_rate=sr)
-                                session_b.pop_frames()
-                            out_b = session_b.push_frame(in_b)
-                            cur_b, txt_b = out_b[-1] if out_b else (zero_frame.copy(), "")
-                        dt_ms = (time.perf_counter() - t_frame) * 1000.0
-                        pair_times_ms.append(dt_ms)
-
-                        cur_a, txt_a = out_a[-1] if out_a else (zero_frame.copy(), "")
-
-                        frames_a.append(cur_a)
-                        if in_opening:
-                            frames_b.append(opening_frames[idx])
-                        elif in_cue:
-                            frames_b.append(cue_frames[cue_idx - 1])
-                        else:
-                            frames_b.append(cur_b)
-                        if txt_a:
-                            transcript.append({"t": t_sec, "speaker": host_a_name, "text": txt_a})
-                        if txt_b and (not in_cue) and (not in_opening):
-                            transcript.append({"t": t_sec, "speaker": host_b_name, "text": txt_b})
-
-                        prev_a, prev_b = cur_a, cur_b
-
-                        # Track natural sentence-ending pauses so topics wrap up cleanly
-                        combined_txt = (txt_a + ("" if (in_cue or in_opening) else txt_b)).strip()
-                        if combined_txt:
-                            ended_with_punct = combined_txt.endswith(("。", "！", "？", ".", "!", "?"))
-
-                        rms_a = float(np.sqrt(np.mean(cur_a ** 2)))
-                        rms_b = float(np.sqrt(np.mean(cur_b ** 2)))
-                        if max(rms_a, rms_b) <= 0.008:
-                            silent_streak += 1
-                        else:
-                            silent_streak = 0
-
-                        if cue_started_frame is None and silent_streak >= clean_pause_frames and ended_with_punct:
-                            last_clean_pause_frame = len(frames_a)
-
-                        # Early-abort bad attempts (prolonged dead-air silence or long solo monologue)
-                        # instead of wasting 3 minutes generating a segment that will fail quality check
-                        if can_early_abort and (not in_opening) and cue_started_frame is None:
-                            if max_silence_abort_sec > 0.0 and (silent_streak * frame_dur_sec) > max_silence_abort_sec:
-                                early_abort_reason = f"prolonged dead-air silence ({silent_streak * frame_dur_sec:.1f}s)"
-                                break
-                            if max_mono_abort_sec > 0.0:
-                                spk_now = host_a_name if txt_a.strip() else (host_b_name if txt_b.strip() else "")
-                                if spk_now:
-                                    if spk_now != cur_mono_spk:
-                                        cur_mono_spk = spk_now
-                                        mono_start_sec = t_sec
-                                    elif (t_sec - mono_start_sec) > max_mono_abort_sec:
-                                        early_abort_reason = f"long monologue by {cur_mono_spk} ({t_sec - mono_start_sec:.1f}s)"
-                                        break
-
-                        # Post-cue clean stop logic (1 closing reply, or short silence, or hard cap)
-                        if cue_started_frame is not None and not in_cue:
-                            after_cue_s = (idx - (cue_started_frame + len(cue_frames))) * frame_dur_sec
-                            if combined_txt:
-                                post_cue_spoke = True
-                                post_cue_ended_punct = combined_txt.endswith(("。", "！", "？", ".", "!", "?"))
-                            if post_cue_spoke and post_cue_ended_punct and silent_streak >= clean_pause_frames:
-                                natural_end_reason = f"wrap-up cue + 1 reply at {t_sec:.1f}s (+{after_cue_s:.1f}s)"
-                                break
-                            if (not post_cue_spoke) and after_cue_s >= post_cue_silence_sec:
-                                natural_end_reason = f"wrap-up cue + silence at {t_sec:.1f}s (+{after_cue_s:.1f}s)"
-                                break
-                            if after_cue_s >= post_cue_max_sec:
-                                natural_end_reason = f"wrap-up cue + cap at {t_sec:.1f}s (+{after_cue_s:.1f}s)"
-                                break
-                        elif not fixed_duration and not use_wrapup_cue and t_sec >= min_dur:
-                            # Fallback silence-only natural end when wrap-up cue is disabled
-                            if silent_streak >= clean_pause_frames:
-                                recent_txt = "".join(
-                                    ev["text"] for ev in transcript if t_sec - float(ev["t"]) <= 15.0
-                                )
-                                if any(cue in recent_txt for cue in wrapup_cues):
-                                    natural_end_reason = f"wrap-up phrase at {t_sec:.1f}s"
-                                    break
-                            if t_sec >= target_dur and silent_streak >= end_silence_frames and ended_with_punct:
-                                natural_end_reason = f"natural pause at {t_sec:.1f}s"
-                                break
-
-                        if idx % 30 == 0:
-                            vram_now = query_nvidia_vram_mb()
-                            if vram_now is not None:
-                                peak_vram = max(peak_vram or 0.0, vram_now)
-
-                        if idx % 10 == 0 or idx == total_frames - 1:
-                            pct = (idx + 1) * 100.0 / total_frames
-                            avg_ms = sum(pair_times_ms) / len(pair_times_ms)
-                            eta_s = max(0.0, (total_frames - idx - 1) * (avg_ms / 1000.0))
-                            eta_min, eta_rem = divmod(int(round(eta_s)), 60)
-                            eta_str = (
-                                f"あと約{eta_min}分{eta_rem:02d}秒"
-                                if eta_min > 0
-                                else f"あと約{eta_rem}秒"
-                            )
-                            if progress_cb is not None:
-                                progress_cb(idx + 1, total_frames, pct, eta_s, eta_str)
-                            if idx % 50 == 0 or idx == total_frames - 1:
-                                logger.info(
-                                    "Progress '%s': %d/%d frames (%.0f%%, avg %.0fms/pair, %s)",
-                                    topic.title,
-                                    idx + 1,
-                                    total_frames,
-                                    pct,
-                                    avg_ms,
-                                    eta_str,
-                                )
-                finally:
-                    # ALWAYS close & free both dialogue sessions to completely discard KV caches
-                    if session_b is not None:
-                        session_b.close()
-                    if session_a is not None:
-                        session_a.close()
-
-                if early_abort_reason:
-                    last_reason = f"early abort: {early_abort_reason}"
-                    logger.warning(
-                        "Corner '%s' aborted early on attempt %d/%d: %s",
-                        topic.title,
-                        attempt,
-                        max_retries + 1,
-                        early_abort_reason,
-                    )
-                    continue
-
-                # If we hit max_dur mid-sentence, trim back to the last clean sentence pause (within 35s)
-                if not fixed_duration and not natural_end_reason and last_clean_pause_frame is not None:
-                    trim_t = last_clean_pause_frame * frame_dur_sec
-                    if trim_t >= min_dur and (len(frames_a) - last_clean_pause_frame) * frame_dur_sec <= 35.0:
-                        frames_a = frames_a[:last_clean_pause_frame]
-                        frames_b = frames_b[:last_clean_pause_frame]
-                        transcript = [ev for ev in transcript if float(ev["t"]) <= trim_t]
-                        natural_end_reason = f"trimmed to last sentence pause at {trim_t:.1f}s"
-
-                actual_dur = len(frames_a) * frame_samples / float(sr)
-                if natural_end_reason:
-                    logger.info("Corner '%s' ended cleanly (%s)", topic.title, natural_end_reason)
-
-                total_gen_sec = time.perf_counter() - t_gen_start
-                audio_a = np.concatenate(frames_a)
-                audio_b = np.concatenate(frames_b)
-
-                ok, reason, speech_ratio = _check_quality(
-                    audio_a,
-                    audio_b,
-                    transcript,
-                    actual_dur,
-                    {"host_a": opts_a, "host_b": opts_b},
-                    qcfg,
-                    self.config.get("moderation", {}),
+                # Build Part 2 context on a fresh KV cache (avoid quoting raw Part 1 lines so Haru-4B won't echo them)
+                clean_detail = _clean_detail_for_situation(topic.detail, topic.title)
+                sit_a2 = (
+                    f"相棒のミナと2人で、お題「{topic.title}」（{clean_detail}）について、"
+                    "具体的な体験談や別の角度からの視点を気さくに語り合っている。"
+                )
+                sit_b2 = (
+                    f"相棒のハルと2人で、お題「{topic.title}」（{clean_detail}）について、"
+                    "ハルの具体的なエピソードに楽しく相槌を打ちながら話を広げている。"
                 )
 
-                arr_ms = np.array(pair_times_ms, dtype=np.float64) if pair_times_ms else np.array([0.0])
+                bridge_phrase, bridge_frames = random.choice(self._bridge_cues) if self._bridge_cues else ("", [])
+                p2_min = max(45.0, min_dur - dur1)
+                p2_target = max(p2_min + 10.0, target_dur - dur1)
+                p2_max = min(max_single_sec + 10.0, max(p2_target + 20.0, max_dur - dur1))
+                p2_trigger = min(max(p2_min, p2_target - 10.0), p2_max - 15.0)
+
+                def _cb_p2(f_idx: int, f_tot: int, pct: float, eta_s: float, eta_str: str) -> None:
+                    if progress_cb is not None:
+                        progress_cb(f_tot + f_idx, f_tot * 2, 50.0 + pct * 0.5, eta_s, f"後半 {eta_str}")
+
+                a2, b2, tr2, m2, _sa2, _sb2, dur2 = self._generate_chapter(
+                    topic=topic,
+                    min_dur=p2_min,
+                    target_dur=p2_target,
+                    max_dur=p2_max,
+                    fixed_duration=False,
+                    opening_phrase=bridge_phrase,
+                    opening_frames=bridge_frames,
+                    defer_host_b=defer_host_b,
+                    wrapup_pool=active_wrapup_pool if use_wrapup_cue else [],
+                    cue_trigger_sec=p2_trigger,
+                    cue_max_wait_sec=cue_max_wait_sec,
+                    post_cue_silence_sec=post_cue_silence_sec,
+                    post_cue_max_sec=post_cue_max_sec,
+                    stop_event=stop_event,
+                    progress_cb=_cb_p2 if progress_cb else None,
+                    situation_override_a=sit_a2,
+                    situation_override_b=sit_b2,
+                    chapter_label="Part 2/2",
+                )
+
+                # Seamlessly stitch Part 1 + brief pause + Part 2 with smooth splice fades
+                gap_sec = max(0.0, float(rcfg.get("gap_sec", 0.4)))
+                gap_n = int(round(gap_sec * sr))
+                fade_n = min(int(sr * 0.015), len(a1) // 4, len(a2) // 4)
+                if fade_n > 0:
+                    ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+                    a1 = a1.copy()
+                    b1 = b1.copy()
+                    a2 = a2.copy()
+                    b2 = b2.copy()
+                    a1[-fade_n:] *= ramp[::-1]
+                    b1[-fade_n:] *= ramp[::-1]
+                    a2[:fade_n] *= ramp
+                    b2[:fade_n] *= ramp
+                gap_arr = np.zeros(gap_n, dtype=np.float32)
+                audio_a = np.concatenate([a1, gap_arr, a2])
+                audio_b = np.concatenate([b1, gap_arr, b2])
+                offset_s = len(a1) / float(sr) + gap_sec
+                transcript = list(tr1)
+                for ev in tr2:
+                    shifted = dict(ev)
+                    shifted["t"] = round(float(ev.get("t", 0.0)) + offset_s, 2)
+                    transcript.append(shifted)
+                actual_dur = len(audio_a) / float(sr)
+                total_gen = m1.total_gen_sec + m2.total_gen_sec
                 metrics = SegmentMetrics(
-                    frames_generated=len(frames_a),
+                    frames_generated=m1.frames_generated + m2.frames_generated,
                     duration_sec=actual_dur,
-                    total_gen_sec=total_gen_sec,
-                    avg_pair_frame_ms=float(np.mean(arr_ms)),
-                    p50_pair_frame_ms=float(np.percentile(arr_ms, 50)),
-                    p95_pair_frame_ms=float(np.percentile(arr_ms, 95)),
-                    rtf=total_gen_sec / max(0.001, actual_dur),
-                    device=self._model.device,
-                    peak_vram_mb=peak_vram,
-                    speech_ratio=speech_ratio,
-                    attempts=attempts,
+                    total_gen_sec=total_gen,
+                    avg_pair_frame_ms=(m1.avg_pair_frame_ms + m2.avg_pair_frame_ms) / 2.0,
+                    p50_pair_frame_ms=(m1.p50_pair_frame_ms + m2.p50_pair_frame_ms) / 2.0,
+                    p95_pair_frame_ms=max(m1.p95_pair_frame_ms, m2.p95_pair_frame_ms),
+                    rtf=total_gen / max(0.001, actual_dur),
+                    device=m1.device,
+                    peak_vram_mb=max(m1.peak_vram_mb or 0.0, m2.peak_vram_mb or 0.0) or None,
+                    speech_ratio=(m1.speech_ratio * dur1 + m2.speech_ratio * dur2) / max(0.001, dur1 + dur2),
+                    attempts=m1.attempts + m2.attempts,
                 )
-                best_payload = (audio_a, audio_b, transcript, metrics, seed_a, seed_b, actual_dur)
-
-                if ok:
-                    logger.info(
-                        "Corner '%s' passed quality check (dur=%.1fs, speech_ratio=%.2f, avg=%.1fms/frame-pair, RTF=%.2f)",
-                        topic.title,
-                        actual_dur,
-                        speech_ratio,
-                        metrics.avg_pair_frame_ms,
-                        metrics.rtf,
-                    )
-                    break
-
-                last_reason = reason
-                logger.warning(
-                    "Corner '%s' failed quality check on attempt %d/%d: %s",
+                logger.info(
+                    "Stitched 2-chapter relay '%s': Part1=%.1fs + Part2=%.1fs -> total=%.1fs",
                     topic.title,
-                    attempt,
-                    max_retries + 1,
-                    reason,
+                    dur1,
+                    dur2,
+                    actual_dur,
                 )
-
-            assert best_payload is not None
-            audio_a, audio_b, transcript, metrics, seed_a, seed_b, actual_dur = best_payload
-            if last_reason and attempts > max_retries:
-                logger.warning("Using last attempt despite quality warning: %s", last_reason)
+            else:
+                audio_a, audio_b, transcript, metrics, seed_a, seed_b, actual_dur = self._generate_chapter(
+                    topic=topic,
+                    min_dur=min_dur,
+                    target_dur=target_dur,
+                    max_dur=max_dur,
+                    fixed_duration=fixed_duration,
+                    opening_phrase=opening_phrase if use_opening_cue else "",
+                    opening_frames=opening_frames if use_opening_cue else [],
+                    defer_host_b=defer_host_b,
+                    wrapup_pool=active_wrapup_pool if use_wrapup_cue else [],
+                    cue_trigger_sec=cue_trigger_sec,
+                    cue_max_wait_sec=cue_max_wait_sec,
+                    post_cue_silence_sec=post_cue_silence_sec,
+                    post_cue_max_sec=post_cue_max_sec,
+                    stop_event=stop_event,
+                    progress_cb=progress_cb,
+                )
 
             # Guarantee zero prolonged dead-air silence by compacting gaps > max_silence_gap_sec
             max_gap_sec = float(self.config.get("audio", {}).get("max_silence_gap_sec", 2.0))

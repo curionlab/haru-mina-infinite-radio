@@ -134,6 +134,10 @@ class RadioStreamer:
         self.station_id_wav = base_dir / str(sid_cfg.get("cache_dir", "assets/cues")) / "station_id.wav"
         mcfg = config.get("music", {})
         self.station_id_before_music = bool(mcfg.get("play_station_id_before_music", False))
+        tcfg = mcfg.get("theme_song", {})
+        self.theme_song_enabled = bool(tcfg.get("enabled", True))
+        self.theme_song_wav = base_dir / str(tcfg.get("wav_path", "assets/theme_song.wav"))
+        self.theme_song_meta = base_dir / str(tcfg.get("meta_path", "assets/theme_song.json"))
         self.program_mode = str(config.get("program", {}).get("mode", "talk")).strip().lower()
         self.queue_dir = base_dir / qcfg.get("dir", "queue")
         self.logs_dir = base_dir / lcfg.get("dir", "logs")
@@ -407,15 +411,26 @@ class RadioStreamer:
     def _segment_kind(self, wav_path: Path) -> str:
         return self._segment_meta(wav_path)[0]
 
+    def _has_theme_song(self) -> bool:
+        return (
+            self.theme_song_enabled
+            and self.theme_song_wav.exists()
+            and self.theme_song_wav.stat().st_size > 0
+        )
+
+    def _is_theme_song_path(self, wav_path: Path) -> bool:
+        try:
+            return wav_path.resolve() == self.theme_song_wav.resolve()
+        except OSError:
+            return wav_path == self.theme_song_wav
+
     def _pick_next_queued_wav(self, queued: list[Path]) -> Optional[Path]:
         """Select the next WAV to air based on program_mode (talk / music / talk_music)."""
-        if not queued:
-            return None
         if self.program_mode == "music":
             for p in queued:
                 if self._segment_kind(p) == "music":
                     return p
-            return None
+            return self.theme_song_wav if self._has_theme_song() else None
         if self.program_mode == "talk":
             for p in queued:
                 if self._segment_kind(p) == "talk":
@@ -428,8 +443,14 @@ class RadioStreamer:
                     kind, paired = self._segment_meta(p)
                     if kind == "music" and paired == self._last_played_talk_id:
                         return p
-            preferred = "music"
-        elif self._last_played_kind == "music":
+            for p in queued:
+                if self._segment_kind(p) == "music":
+                    return p
+            # Music generation hasn't caught up yet -> air the station theme song instead of skipping music
+            if self._has_theme_song():
+                return self.theme_song_wav
+            return queued[0] if queued else None
+        if self._last_played_kind == "music":
             preferred = "talk"
         else:
             start_with = str(self.config.get("program", {}).get("start_with", "talk")).strip().lower()
@@ -437,7 +458,9 @@ class RadioStreamer:
         for p in queued:
             if self._segment_kind(p) == preferred:
                 return p
-        return queued[0]
+        if queued:
+            return queued[0]
+        return self.theme_song_wav if self._has_theme_song() else None
 
     def _ensure_ambient_pcm(self) -> bytes:
         """Generate a 20-second gentle ambient drone loop via FFmpeg if no BGM files exist."""
@@ -616,7 +639,8 @@ class RadioStreamer:
             queued = self._list_queued_wavs()
             wav_path = self._pick_next_queued_wav(queued)
             if wav_path is not None:
-                meta_path = wav_path.with_suffix(".json")
+                is_theme_song = self._is_theme_song_path(wav_path)
+                meta_path = self.theme_song_meta if is_theme_song else wav_path.with_suffix(".json")
                 topic_title = wav_path.stem
                 topic_detail = ""
                 topic_source_label = ""
@@ -745,7 +769,8 @@ class RadioStreamer:
                 self._current_wav_name = ""
                 self._current_segment_kind = None
                 self._upcoming_cache_ts = 0.0
-                self._archive_and_cleanup_segment(wav_path)
+                if not is_theme_song:
+                    self._archive_and_cleanup_segment(wav_path)
             else:
                 # Queue empty -> stream fallback BGM or ambient sound
                 bgm_file = self._pick_bgm_file()

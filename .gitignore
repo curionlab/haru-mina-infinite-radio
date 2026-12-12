@@ -21,6 +21,8 @@ assets/cues/*
 !assets/cues/.gitkeep
 assets/bgm/*
 !assets/bgm/.gitkeep
+assets/theme_song.wav
+assets/theme_song.json
 
 # OS / editor
 Thumbs.db
