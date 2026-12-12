@@ -288,6 +288,29 @@ def _clean_topic_for_speech(title: str, max_chars: int = 55) -> str:
     return s
 
 
+def _clean_detail_for_situation(detail: str, title: str) -> str:
+    """Strip blog boilerplate (Advent Calendar intros, read-time notices, author self-intros)
+    from RSS summaries so Haru-4B focuses on the actual topic instead of article metadata."""
+    s = str(detail or "").strip()
+    if not s:
+        return f"「{title}」について、身近な視点や体験から語り合う"
+    # Split into Japanese sentences and drop boilerplate meta-intro sentences
+    parts = re.split(r"(?<=[。！？!?])\s*", s)
+    boilerplate_re = re.compile(
+        r"(Advent\s*Calendar|アドベントカレンダー|アドカレ|"
+        r"日目の記事|分で読めます|分程度で読めます|"
+        r"この記事は.*(記事です|まとめです|紹介します)|"
+        r"新卒で.*入社|エンジニアの.*です|はじめまして|こんにちは[、。])",
+        re.IGNORECASE,
+    )
+    kept = [p.strip() for p in parts if p.strip() and not boilerplate_re.search(p)]
+    cleaned = " ".join(kept).strip()
+    # If almost nothing substantive remains after stripping boilerplate, fall back cleanly
+    if len(cleaned) < 16 or cleaned.endswith("…") and len(cleaned) < 28:
+        return f"「{title}」について、身近な視点や体験から語り合う"
+    return cleaned[:160]
+
+
 def _synthesize_host_b_cue_frames(
     phrase: str,
     config: dict,
@@ -942,9 +965,10 @@ class HaruDialogueEngine:
     ) -> dict[str, Any]:
         hcfg = self.config["hosts"][host_key]
         dcfg = self.config["dialogue"]
+        clean_detail = _clean_detail_for_situation(topic.detail, topic.title)
         situation = hcfg["situation_template"].format(
             topic=topic.title,
-            detail=topic.detail,
+            detail=clean_detail,
         )
         return {
             "voice": hcfg["voice_name"],
