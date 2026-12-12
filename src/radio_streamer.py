@@ -389,7 +389,11 @@ class RadioStreamer:
         return sorted(
             p
             for p in self.queue_dir.iterdir()
-            if p.is_file() and p.suffix == ".wav" and not p.name.endswith(".tmp.wav")
+            if p.is_file()
+            and p.suffix == ".wav"
+            and p.name.startswith("seg_")
+            and not p.name.endswith((".tmp.wav", ".raw48k.wav"))
+            and p.with_suffix(".json").exists()
         )
 
     def _segment_meta(self, wav_path: Path) -> tuple[str, str]:
