@@ -72,9 +72,9 @@ dialogue:
     # Maximum headline characters read aloud in the opening cue
     title_max_chars: 55
     templates:
-      - "ハルさん、次のテーマなんだけど、{topic}なんだって！どう思う？"
-      - "ねえハルさん、次は、{topic}について話そうよ！ハルさんはどう？"
-      - "ハルさん、今回のお題は、{topic}だよ！まずどう思った？"
+      - "次のテーマなんだけど、{topic}なんだって！どう思う？"
+      - "ねえねえ、次は、{topic}について話そうよ！どうかな？"
+      - "今回のお題は、{topic}だよ！まずどう思った？"
   # Audio wrap-up cue injected as Host B so Host A naturally closes the corner
   wrapup_cue:
     enabled: true
@@ -144,7 +144,7 @@ hosts:
     backchannel: "mid"
     other_name: "ミナ"
     relationship: "長年一緒にラジオ番組を続けている仲の良い相棒"
-    situation_template: "仲の良い2人のラジオ番組。今回のお題「{topic}」（{detail}）について、自分の体験や感想を交えながら楽しく語り合っている。"
+    situation_template: "相棒のミナと2人のラジオ番組。今回のお題「{topic}」（{detail}）について、自分の体験や感想を話しながらミナにも楽しく話を振っている。"
     # Higher eop_bias makes Haru initiate speaking and break pauses first
     eop_bias: 0.6
     pan: -0.25
